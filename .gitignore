@@ -33,3 +33,7 @@ logs/
 *.log
 
 fsb-linux-amd64
+video-index.json
+
+# Windows Telegram Bot API runtime, local state and temporary files
+/telegram-bot-api/

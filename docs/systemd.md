@@ -16,6 +16,7 @@
 /opt/fsb/
 ├── fsb-linux-amd64     # 二进制
 ├── fsb.env             # 配置（含 BOT_TOKEN 等敏感信息）
+├── video-index.json    # 两个 Telegram 群组共用的播放索引
 ├── fsb.session         # 主 bot 会话（自动生成）
 ├── sessions/           # 多 bot worker 会话（USE_SESSION_FILE=true 时）
 └── logs/app.log        # 应用日志（自动轮转：10MB × 3 份，保留 7 天）
@@ -66,9 +67,7 @@ systemctl restart fsb
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `REDIS_ADDR` | `localhost:6379` | `/v/:filename` 用的 Redis，键形如 `vid:S0003` → message ID |
-| `REDIS_PASSWORD` | 空 | Redis 密码 |
-| `REDIS_DB` | `0` | Redis 库号 |
+| `VIDEO_INDEX_FILE` | `video-index.json` | 播放索引路径。相对路径基于 FSB 的工作目录 |
 | `TG_ERROR_EXIT_THRESHOLD` | `5` | 同一 bot 连续连接错误多少次后退出进程交给 systemd 重启；`0` 关闭 |
 
 建议：
@@ -76,6 +75,43 @@ systemctl restart fsb
 - 改配置前先备份：`cp fsb.env fsb.env.bak.$(date +%F)`。
 - `fsb.env` 含 token，**不要提交到 git**（仓库 `.gitignore` 已忽略）。
 - 不想把 token 放文件里，也可以用 systemd 的 `Environment=` / `EnvironmentFile=`。环境变量会和 `fsb.env` 合并；同名时以 systemd 设置的为准（加载 `fsb.env` 时不会覆盖已存在的环境变量）。
+
+### 用一个 FSB 播放两个 Telegram 群组
+
+`video-index.json` 以 Telegram 群组 ID 为第一层键，每个群组下直接存放「播放键 → 消息 ID」。可参考 [示例](../video-index.example.json)。
+
+```json
+{
+  "-1001111111111": {
+    "S0001": 42,
+    "S0001-ld": 43
+  },
+  "-1002222222222": {
+    "22000": 42
+  }
+}
+```
+
+- 播放键须全局唯一。保留前导零和画质后缀，例如 `00001`、`S0001-ld`。接口支持 `/v/S0001` 和 `/v/S0001.mp4`。
+- 上传成功后找到 `result.chat.id` 对应的群组，在该组下添加播放键，值填 `result.message_id`。群组须为超级群组或频道。主 bot 和所有取流 worker 都需要能读取索引中的群组及对应消息。
+- `LOG_CHANNEL` 继续负责 Bot 转发和旧版 `/stream/<消息ID>?hash=...` 链接。两个群组共用 `/v/<播放键>`。对于当前服务器的 `LOG_CHANNEL`，仍重定向到原来的 `/stream/<消息ID>`，沿用原缓存键。其他群组的视频通过 `/stream/index/<播放键>` 使用同一套 Nginx 分片缓存。若原来第二个群组也发过旧式直链，需由原入口保留兼容或更新为 `/v/` 地址。
+- 服务启动时把索引一次性加载到内存。索引缺失、格式错误、群组 ID 重复或播放键冲突会阻止启动。需要先单独运行转发命令时，可以用有效的空索引 `{}`。
+
+
+#### 发布索引
+
+首次切换先备份旧索引和 FSB 二进制，再把支持按群组分组的 FSB 程序和新索引一起发布。把同一份完整的 `video-index.json` 上传到每台媒体服务器，例如 `/opt/fsb/video-index.json.new`，然后在同一目录替换并重启。
+
+```bash
+cd /opt/fsb
+mv video-index.json.new video-index.json
+systemctl restart fsb
+journalctl -u fsb -n 30 --no-pager
+```
+
+从每个群组选一个样片，通过相同的 `/v/<播放键>` 接口验播。反代如果使用路径规则，需要把 `/v/` 和 `/stream/` 都转给 FSB。验收完成后，可以移除旧的 `REDIS_*` 配置。确认 Redis 无其他使用方后再下线服务。后续上传新视频只需发布更新后的索引并重启。
+
+Docker Compose 使用此仓库构建镜像，并只读挂载项目目录下的 `video-index.json`。本地以文件替换方式更新索引后，用 `docker compose up -d --force-recreate` 重新挂载。
 
 ### 用 drop-in 覆盖，不改主文件
 

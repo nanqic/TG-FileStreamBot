@@ -58,10 +58,7 @@ type config struct {
 	StreamTimeoutSec  int `envconfig:"STREAM_TIMEOUT_SEC" default:"30"`
 	StreamMaxRetries  int `envconfig:"STREAM_MAX_RETRIES" default:"3"`
 
-	// redis (used by /v/:filename mapping)
-	RedisAddr     string `envconfig:"REDIS_ADDR" default:"localhost:6379"`
-	RedisPassword string `envconfig:"REDIS_PASSWORD"`
-	RedisDB       int    `envconfig:"REDIS_DB" default:"0"`
+	VideoIndexFile string `envconfig:"VIDEO_INDEX_FILE" default:"video-index.json"`
 
 	// exit the process after this many consecutive Telegram connection errors
 	// on the same client, so a supervisor (systemd/docker) restarts it. 0 disables.

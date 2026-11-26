@@ -29,6 +29,10 @@ will. Specifically you can redistribute and/or modify it under the terms of the
 published by the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version. Also keep in mind that all the forks of this repository MUST BE OPEN-SOURCE and MUST BE UNDER THE SAME LICENSE.
 
+## Windows 本地 Telegram Bot API
+
+在 Windows 上准备本地 Bot API 来上传视频和音频。重新克隆后的下载、构建和启动步骤见 [Windows 本地 Bot API](docs/windows-bot-api.md)。
+
 ## 交叉编译 Linux AMD64 版本
 
 ```powershell

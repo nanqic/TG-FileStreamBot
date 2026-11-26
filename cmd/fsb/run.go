@@ -4,6 +4,7 @@ import (
 	"EverythingSuckz/fsb/config"
 	"EverythingSuckz/fsb/internal/bot"
 	"EverythingSuckz/fsb/internal/cache"
+	"EverythingSuckz/fsb/internal/mediaindex"
 	"EverythingSuckz/fsb/internal/routes"
 	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
@@ -44,7 +45,12 @@ func runApp(cmd *cobra.Command, args []string) {
 	log := utils.Logger
 	mainLogger := log.Named("Main")
 	mainLogger.Info("Starting server")
-	router := getRouter(log)
+	index, err := mediaindex.Load(config.ValueOf.VideoIndexFile)
+	if err != nil {
+		mainLogger.Fatal("Failed to load video index", zap.Error(err))
+	}
+	mainLogger.Info("Loaded video index", zap.String("file", config.ValueOf.VideoIndexFile), zap.Int("entries", len(index)))
+	router := getRouter(log, index)
 
 	mainBot, err := bot.StartClient(log)
 	if err != nil {
@@ -66,7 +72,7 @@ func runApp(cmd *cobra.Command, args []string) {
 	}
 }
 
-func getRouter(log *zap.Logger) *gin.Engine {
+func getRouter(log *zap.Logger, index mediaindex.Index) *gin.Engine {
 	if config.ValueOf.Dev {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -82,6 +88,6 @@ func getRouter(log *zap.Logger) *gin.Engine {
 			Version: versionString,
 		})
 	})
-	routes.Load(log, router)
+	routes.Load(log, router, index)
 	return router
 }

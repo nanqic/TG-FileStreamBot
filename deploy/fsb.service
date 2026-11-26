@@ -1,12 +1,12 @@
 [Unit]
 Description=Telegram File Stream Bot (fsb)
 Documentation=https://github.com/EverythingSuckz/TG-FileStreamBot
-After=network-online.target redis-server.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-# fsb.env / fsb.session / sessions/ / logs/ 都按工作目录解析
+# fsb.env / video-index.json / fsb.session / sessions/ / logs/ 都按工作目录解析
 WorkingDirectory=/opt/fsb
 ExecStart=/opt/fsb/fsb-linux-amd64 run
 

@@ -3,6 +3,7 @@ package routes
 import (
 	"EverythingSuckz/fsb/config"
 	"EverythingSuckz/fsb/internal/bot"
+	"EverythingSuckz/fsb/internal/mediaindex"
 	"EverythingSuckz/fsb/internal/stream"
 	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
@@ -20,37 +21,30 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 )
 
 var log *zap.Logger
 
-// Redis 客户端，在 LoadHome 里按配置初始化（REDIS_ADDR / REDIS_PASSWORD / REDIS_DB）
-var rdb *redis.Client
-
 func (e *allRoutes) LoadHome(r *Route) {
 	log = e.log.Named("Stream")
 	defer log.Info("Loaded stream route")
-	rdb = redis.NewClient(&redis.Options{
-		Addr:     config.ValueOf.RedisAddr,
-		Password: config.ValueOf.RedisPassword,
-		DB:       config.ValueOf.RedisDB,
-	})
 	r.Engine.GET("/stream/:messageID", getStreamRoute)
-	r.Engine.GET("/v/:filename", StreamByFileName)
+	r.Engine.GET("/stream/index/:key", indexedStream(r.MediaIndex))
+	r.Engine.GET("/v/:filename", streamByFileName(r.MediaIndex))
 }
 
 func getStreamRoute(ctx *gin.Context) {
-	w := ctx.Writer
-	r := ctx.Request
-
-	messageIDParm := ctx.Param("messageID")
-	messageID, err := strconv.Atoi(messageIDParm)
+	messageID, err := strconv.Atoi(ctx.Param("messageID"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		http.Error(ctx.Writer, err.Error(), http.StatusBadRequest)
 		return
 	}
+	streamMessage(ctx, mediaindex.Message{ChannelID: config.ValueOf.LogChannelID, MessageID: messageID})
+}
 
+func streamMessage(ctx *gin.Context, message mediaindex.Message) {
+	w := ctx.Writer
+	r := ctx.Request
 	authHash := ctx.Query("hash")
 	if authHash == "" {
 		http.Error(w, "missing hash param", http.StatusBadRequest)
@@ -58,7 +52,7 @@ func getStreamRoute(ctx *gin.Context) {
 	}
 
 	file, worker, err := utils.TimeFuncWithResult2(log, "FileFromMessage", func() (*types.File, *bot.Worker, error) {
-		return fetchFile(ctx, messageID)
+		return fetchFile(ctx, message)
 	})
 	if err != nil {
 		http.Error(w, err.Error(), fileErrorStatus(err, http.StatusBadRequest))
@@ -170,56 +164,9 @@ func getStreamRoute(ctx *gin.Context) {
 	}
 }
 
-// StreamByFileName 处理 /v/:filename 的请求
-func StreamByFileName(c *gin.Context) {
-	// 1. 获取 URL 中的文件名，例如 "S0107.mp4" 或 "S0107"
-	filename := c.Param("filename")
-
-	// 2. 去除后缀名，拿到纯编号 "S0107"，以匹配 Redis 中的 Key
-	nameOnly := strings.TrimSuffix(filename, filepath.Ext(filename))
-	redisKey := "vid:" + nameOnly
-
-	// 3. 从 Redis 查询对应的 Message ID
-	msgIDStr, err := rdb.Get(c.Request.Context(), redisKey).Result()
-	if err == redis.Nil {
-		c.String(http.StatusNotFound, "Video mapping not found in Redis")
-		return
-	} else if err != nil {
-		c.String(http.StatusInternalServerError, "Redis query error")
-		return
-	}
-
-	messageID, err := strconv.Atoi(msgIDStr)
-	if err != nil {
-		c.String(http.StatusBadRequest, "Invalid message ID in Redis")
-		return
-	}
-
-	// 4. 获取文件信息以生成正确的 Hash 校验参数
-	file, _, err := fetchFile(c, messageID)
-	if err != nil {
-		c.String(fileErrorStatus(err, http.StatusInternalServerError), "Failed to fetch file info from Telegram: "+err.Error())
-		return
-	}
-
-	expectedHash := utils.PackFile(
-		file.FileName,
-		file.FileSize,
-		file.MimeType,
-		file.ID,
-	)
-	hash := utils.GetShortHash(expectedHash)
-
-	// 5. 核心：直接 302 重定向到带 Hash 校验的原生播放路由
-	q := c.Request.URL.Query()
-	q.Set("hash", hash)
-	targetURL := fmt.Sprintf("/stream/%d?%s", messageID, q.Encode())
-	c.Redirect(http.StatusFound, targetURL)
-}
-
 // fetchFile 取文件信息。遇到 Telegram 连接类错误（如 CONNECTION_NOT_INITED）时，
 // 换下一个 worker 重试，直到所有 worker 都试过；其他错误直接返回。
-func fetchFile(ctx context.Context, messageID int) (*types.File, *bot.Worker, error) {
+func fetchFile(ctx context.Context, message mediaindex.Message) (*types.File, *bot.Worker, error) {
 	attempts := len(bot.Workers.Bots)
 	if attempts == 0 {
 		return nil, nil, errors.New("no bot workers available")
@@ -227,7 +174,7 @@ func fetchFile(ctx context.Context, messageID int) (*types.File, *bot.Worker, er
 	var lastErr error
 	for i := 0; i < attempts; i++ {
 		worker := bot.GetNextWorker()
-		file, err := utils.FileFromMessage(ctx, worker.Client, messageID)
+		file, err := utils.FileFromMessage(ctx, worker.Client, message.ChannelID, message.MessageID)
 		if err == nil {
 			return file, worker, nil
 		}
@@ -236,7 +183,7 @@ func fetchFile(ctx context.Context, messageID int) (*types.File, *bot.Worker, er
 			break
 		}
 		log.Warn("Telegram connection error, trying next worker",
-			zap.Int("workerID", worker.ID), zap.Int("messageID", messageID), zap.Error(err))
+			zap.Int("workerID", worker.ID), zap.Int64("channelID", message.ChannelID), zap.Int("messageID", message.MessageID), zap.Error(err))
 	}
 	return nil, nil, lastErr
 }
