@@ -176,7 +176,7 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o fsb-linux-amd64 ./cmd/fsb
 | 页面报 `CONNECTION_NOT_INITED`，HTTP 503 | 与 Telegram 的连接坏了。程序会先换其他 worker 重试，连续失败到阈值后自动退出重启；也可以手动 `systemctl restart fsb` |
 | `Too many consecutive Telegram connection errors, exiting` | 自愈机制触发的正常退出，systemd 会在 5 秒后拉起。如果频繁出现，检查服务器网络和 bot token 是否被重置 |
 | `systemctl status` 显示 `start-limit-hit` | 10 分钟内重启超过 10 次，通常是配置错误。修好后执行 `systemctl reset-failed fsb && systemctl start fsb` |
-| `Video mapping not found in Redis`，HTTP 404 | Redis 里没有 `vid:<编号>` 这个键 |
+| `Video mapping not found`，HTTP 404 | `video-index.json` 里没有对应的播放键，或更新索引后未重启 FSB |
 | `this file was deleted`，HTTP 404 | 群组里对应的消息被删了 |
 | 端口被占用 `bind: address already in use` | 还有手动启动的旧进程：`ps -ef \| grep fsb`，停掉后再 `systemctl restart fsb` |
 
@@ -230,4 +230,4 @@ systemctl enable --now fsb-healthcheck.timer
 systemctl list-timers | grep fsb
 ```
 
-注意：巡检用的视频编号要是 Redis 里真实存在、群里也没被删的，否则会误判后反复重启。
+注意：巡检用的视频编号要是 `video-index.json` 里真实存在、群里也没被删的，否则会误判后反复重启。

@@ -29,9 +29,11 @@ will. Specifically you can redistribute and/or modify it under the terms of the
 published by the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version. Also keep in mind that all the forks of this repository MUST BE OPEN-SOURCE and MUST BE UNDER THE SAME LICENSE.
 
-## Windows 本地 Telegram Bot API
+## Windows 本地 Telegram Bot API 与批量上传
 
-在 Windows 上准备本地 Bot API 来上传视频和音频。重新克隆后的下载、构建和启动步骤见 [Windows 本地 Bot API](docs/windows-bot-api.md)。
+在 Windows 上启动本地 Bot API、向 Telegram 群组单文件/批量上传视频并自动更新 `video-index.json` 的完整步骤，见 [Windows 本地 Bot API 与群组批量上传指南](docs/windows-bot-api.md)。
+
+Linux 服务器部署、索引发布与 `systemd` 管理见 [systemd 部署文档](docs/systemd.md)。
 
 ## 交叉编译 Linux AMD64 版本
 
