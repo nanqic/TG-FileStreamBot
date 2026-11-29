@@ -35,6 +35,8 @@ published by the Free Software Foundation, either version 3 of the License, or
 
 Linux 服务器部署、索引发布与 `systemd` 管理见 [systemd 部署文档](docs/systemd.md)。
 
+HTTPS 反代、分片缓存与证书签发顺序见 [nginx 反代文档](docs/nginx.md)。
+
 ## 交叉编译 Linux AMD64 版本
 
 ```powershell

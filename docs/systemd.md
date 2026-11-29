@@ -182,17 +182,35 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o fsb-linux-amd64 ./cmd/fsb
 
 ## 可选：外部巡检
 
-自愈机制只能处理"程序还在跑、但 Telegram 请求持续失败"的情况。想再兜一层底，可以加一个 systemd timer，定期请求一个已知能播的视频，非 2xx/3xx 就重启。
+可选的 systemd timer 会定期探测一个已知可用的 `/v/<key>`。此路由使用文件元数据生成 302 跳转，巡检停在跳转前，因此可以发现取元数据失败，无法验证实际视频字节能否取回。
+
+| 巡检结果 | 含义 | 脚本操作 |
+| --- | --- | --- |
+| `2xx / 3xx` | 探测成功，正常播放键通常返回 302 | 退出 |
+| `404` | 索引缺少播放键或 Telegram 消息已删除 | 记录，检查播放键 |
+| `503` | `IsTGConnectionError` 匹配，内置自愈也使用这一判断并按 bot 计数 | 重启 |
+| 其他 `5xx` 或连接失败 | 其他取元数据错误，或本机探测连接失败、超时 | 重启 |
+| 其他状态码 | 探测收到意外响应 | 记录 |
+
+`FLOOD_WAIT` 可能返回 500。自动重启无法解除 Telegram 限流，还会切断正在传输的流。遇到限流时可以使用 [Nginx 分片缓存](nginx.md) 减少回源量，配合告警观察。
 
 `/opt/fsb/healthcheck.sh`：
 
 ```bash
 #!/bin/sh
-# 不跟随重定向：/v/ 正常返回 302，Telegram 出问题返回 5xx
-code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "http://127.0.0.1:8080/v/S0003")
+# 保留 /v/ 的状态码，避免拉取视频内容。
+if ! code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 'http://127.0.0.1:8080/v/S0003'); then
+    code=000
+fi
+
 case "$code" in
-  2*|3*) exit 0 ;;
-  *) echo "fsb healthcheck failed: HTTP $code, restarting"; systemctl restart fsb ;;
+    2??|3??) exit 0 ;;
+    404) echo 'fsb healthcheck: video missing (HTTP 404), check the playback key' ;;
+    000|5??)
+        echo "fsb healthcheck failed (HTTP $code), restarting"
+        systemctl restart fsb
+        ;;
+    *) echo "fsb healthcheck: unexpected HTTP $code" ;;
 esac
 ```
 
@@ -230,4 +248,4 @@ systemctl enable --now fsb-healthcheck.timer
 systemctl list-timers | grep fsb
 ```
 
-注意：巡检用的视频编号要是 `video-index.json` 里真实存在、群里也没被删的，否则会误判后反复重启。
+巡检用的播放键应对应 `video-index.json` 中仍可用的视频。收到 404 日志后，更新巡检用的播放键。
