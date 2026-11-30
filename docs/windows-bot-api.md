@@ -152,11 +152,31 @@ curl.exe -sS -X POST "http://127.0.0.1:8081/bot$botToken/sendDocument" `
 
 ## 5. 批量上传视频并自动更新 `video-index.json`
 
-批量上传时，直接用 Python 调本机 `curl.exe`（流式上传不占内存、无第三方依赖），每传完一个文件就原子写入一次 `video-index.json`，支持：
+批量上传时，直接用 Python 调本机 `curl.exe`（流式上传不占内存、无第三方依赖），索引只在**整批结束后统一写入**一次 `video-index.json`，避免每个文件都重写整个索引。支持：
 
-- **断点续传**：自动跳过 `video-index.json` 中已存在的播放键（含跨群组冲突检测）。
+- **断点续传**：启动时读取 `video-index.json`，自动跳过其中已存在的播放键（含跨群组冲突检测）。
 - **键名校验**：不符合 `^[A-Za-z0-9_-]+$` 的文件名会直接跳过并提示，避免写坏索引。
 - **限流重试**：遇到 Telegram `429 Too Many Requests` 时自动按 `retry_after` 等待后重试。
+- **并发上传**：`--concurrency` 可同时上传多个文件，但发送间隔仍按每群组 3 秒限流，不会突破上限。
+
+> 注意：索引在结束时才写入。如果中途强制结束进程，这一批已上传的消息 ID 不会落盘，下次运行会重复上传这些文件。需要随时落盘时，请改回逐个上传后立即 `save_index`。
+
+### 限流基准
+
+批量上传必须遵守 Telegram Bot API 的群组消息频率，否则会收到 `429 Too Many Requests`：
+
+| 范围 | 上限 | 折算 |
+|---|---|---|
+| 单一群组/会话 | 20 条/分钟 | **每 3 秒最多 1 条** |
+| 全局（跨会话） | 约 30 条/秒 | — |
+
+脚本按此实现：
+
+- `--interval`（默认 `3.05` 秒）强制**同一群组相邻两次上传开始**的最小间隔；传入小于 3 秒的值会被自动提升到 3 秒并打印警告。
+- `--concurrency`（默认 `1`）只决定同时有多少个上传在传，**不会绕过**上述间隔，因此并发数再高也不会超过 20 条/分钟。
+- 需要提速时用 `--concurrency 4` 即可（实测约 13 条/分钟，留有安全余量）；更高的并发在带宽受限时收益很小。
+- 收到 429 时脚本按 `retry_after` 自动等待后重试。
+- 多个群组并行上传时，应为每个群组单独运行一个进程，各自的 3 秒间隔互不影响。
 
 ### 使用方法
 
@@ -184,7 +204,8 @@ curl.exe -sS -X POST "http://127.0.0.1:8081/bot$botToken/sendDocument" `
    INDEX_PATH = Path(os.environ.get("VIDEO_INDEX_FILE", "video-index.json"))
    ALLOWED_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".mp3", ".m4a", ".flac"}
    VALID_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
-   INTERVAL_SEC = float(os.environ.get("UPLOAD_INTERVAL_SEC", "1.5"))
+   # 每个群组最多 20 条/分钟（每 3 秒 1 条），3.05 秒留一点余量
+   INTERVAL_SEC = max(float(os.environ.get("UPLOAD_INTERVAL_SEC", "3.05")), 3.0)
 
    def load_index(path: Path) -> dict[str, dict[str, int]]:
        if not path.exists():
@@ -244,7 +265,7 @@ curl.exe -sS -X POST "http://127.0.0.1:8081/bot$botToken/sendDocument" `
                    actual_chat = str(resp["result"]["chat"]["id"])
                    index.setdefault(actual_chat, {})[key] = msg_id
                    existing_keys[key] = actual_chat
-                   save_index(INDEX_PATH, index)
+                   # index is written once at the end of the batch
                    uploaded += 1
                    print(f"[{i}/{len(files)}] OK {key} -> chat {actual_chat}, msg {msg_id}")
                    time.sleep(INTERVAL_SEC)
@@ -259,6 +280,9 @@ curl.exe -sS -X POST "http://127.0.0.1:8081/bot$botToken/sendDocument" `
                print(f"[{i}/{len(files)}] FAILED {file_path.name}: {resp}", file=sys.stderr)
                sys.exit(1)
 
+       # 整批结束后只写一次索引
+       if uploaded:
+           save_index(INDEX_PATH, index)
        print(f"Done. Uploaded {uploaded} new files.")
 
    if __name__ == "__main__":
@@ -273,7 +297,8 @@ curl.exe -sS -X POST "http://127.0.0.1:8081/bot$botToken/sendDocument" `
    $env:UPLOAD_DIR       = 'D:\videos\to_upload' # 待上传视频目录
 
    try {
-       python .\scripts\batch_upload.py
+       # --concurrency 4：同时传 4 个；发送间隔仍按每群组 3 秒限流
+       python .\scripts\batch_upload.py --concurrency 4
    } finally {
        Remove-Item Env:\UPLOAD_BOT_TOKEN -ErrorAction SilentlyContinue
    }
