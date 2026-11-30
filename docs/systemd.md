@@ -69,6 +69,9 @@ systemctl restart fsb
 | --- | --- | --- |
 | `VIDEO_INDEX_FILE` | `video-index.json` | 播放索引路径。相对路径基于 FSB 的工作目录 |
 | `TG_ERROR_EXIT_THRESHOLD` | `5` | 同一 bot 连续连接错误多少次后退出进程交给 systemd 重启；`0` 关闭 |
+| `TRAFFIC_MONTHLY_LIMIT_GB` | `0` | 每月出站流量上限，整数 GB，1 GB = 10 亿字节。`0` 关闭 |
+| `TRAFFIC_INTERFACE` | 空 | 公网网卡名，例如 `eth0` 或 `ens3`。启用限额时必填 |
+| `TRAFFIC_REDIRECT_URL` | 空 | 备用服务的 HTTP(S) 地址，例如 `https://backup.example.com`。启用限额时必填 |
 
 建议：
 
@@ -109,9 +112,25 @@ systemctl restart fsb
 journalctl -u fsb -n 30 --no-pager
 ```
 
-从每个群组选一个样片，通过相同的 `/v/<播放键>` 接口验播。反代如果使用路径规则，需要把 `/v/` 和 `/stream/` 都转给 FSB。验收完成后，可以移除旧的 `REDIS_*` 配置。确认 Redis 无其他使用方后再下线服务。后续上传新视频只需发布更新后的索引并重启。
+从每个群组选一个样片，通过相同的 `/v/<播放键>` 接口验播。反代如果使用路径规则，需要把 `/v/` 和 `/stream/` 都转给 FSB。后续上传新视频只需发布更新后的索引并重启。
 
 Docker Compose 使用此仓库构建镜像，并只读挂载项目目录下的 `video-index.json`。本地以文件替换方式更新索引后，用 `docker compose up -d --force-recreate` 重新挂载。
+
+### 按月限制服务器出站流量
+
+确认 `vnstat` 2.x 已在宿主机运行，并用 `vnstat --dbiflist` 找到纳入统计的公网网卡。FSB 运行用户需要能执行 `vnstat --showconfig` 和 `vnstat -i eth0 --json m 1`。确保 `vnstatd` 和 FSB 调用的 `vnstat` 使用相同的配置与时区。限额按自然月计算，要求 `MonthRotate 1` 且启用月统计（`MonthlyMonths` 不能为 `0`）。
+
+```dotenv
+TRAFFIC_MONTHLY_LIMIT_GB=1000
+TRAFFIC_INTERFACE=eth0
+TRAFFIC_REDIRECT_URL=https://backup.example.com
+```
+
+保存到 `fsb.env` 后重启 FSB。应用启动时检查一次，随后每小时检查。仅计该网卡发送的字节（TX），包括本机其他服务的出站流量。达到限额后，新的 `/v/` 和 `/stream/` 请求返回 302，保留原路径及查询参数。换月后，读取到有效数据但尚无本月记录时按 0 字节处理，恢复本机取流。读取失败或数据库更新时间超过两小时会写入日志并沿用上次成功的判断。首次读取失败时继续本机取流。由于按小时检查且 vnStat 定期落盘，限额可能在下一次检查前被超过。
+
+备用节点需要能读取同一份播放索引及对应的 Telegram 群组，并使用相同的 `HASH_LENGTH`。若要接收旧式 `/stream/<消息ID>` 链接，备用节点还须使用相同的 `LOG_CHANNEL`。各节点的备用域名应避免互相指向。
+
+使用 Nginx 分片缓存时，同时更新 [Nginx 站点配置](nginx.md#流量限额与缓存)，避免缓存命中时绕过限额。Docker Compose 部署时，启用模板中数据库、vnStat 配置和 `/etc/localtime` 的只读挂载。宿主机使用自定义 `DatabaseDir` 时，将实际数据库目录挂载到容器内相同路径。容器中的 vnStat 必须能读取宿主机数据库版本，部署时在容器内执行 `vnstat -i eth0 --json m 1` 验证。VPS 通过同机 Nginx 对外提供服务时，把 Compose 的端口发布绑定到 `127.0.0.1`，或用防火墙限制 FSB 端口，避免外部直连内部检查接口。
 
 ### 用 drop-in 覆盖，不改主文件
 

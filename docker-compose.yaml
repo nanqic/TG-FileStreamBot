@@ -10,6 +10,10 @@ services:
       - ./logs:/app/logs
       - ./fsb.env:/app/fsb.env
       - ./video-index.json:/app/video-index.json:ro
+      # Enable when using the host's vnStat database for the traffic quota.
+      # - /var/lib/vnstat:/var/lib/vnstat:ro
+      # - /etc/vnstat.conf:/etc/vnstat.conf:ro
+      # - /etc/localtime:/etc/localtime:ro
     ports:
       - "${PORT:-8038}:${PORT:-8038}"
     env_file:

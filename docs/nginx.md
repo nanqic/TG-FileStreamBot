@@ -10,7 +10,7 @@
 
 ## 部署步骤
 
-先确认域名解析到这台服务器、公网可访问 80 端口，并用 `nginx -V` 确认 Nginx 带有 `--with-http_slice_module`。以下命令在仓库目录下以 root 执行。
+先确认域名解析到这台服务器、公网可访问 80 端口，并用 `nginx -V` 确认 Nginx 带有 `--with-http_slice_module` 和 `--with-http_auth_request_module`。以下命令在仓库目录下以 root 执行。
 
 ```bash
 # 遇到失败就停止，避免签发或加载后续配置
@@ -52,6 +52,14 @@ certbot renew --cert-name media.example.com --dry-run --run-deploy-hooks
 `fsb.env` 里的 `HOST` 必须与新域名一致（`HOST=https://media.example.com`），否则 bot 生成出来的链接仍然指向旧地址。
 
 正式模板会在 80 端口直接提供 `/.well-known/acme-challenge/`，其余 HTTP 请求跳转到 HTTPS。确认安装 Certbot 时提供的自动续期任务已启用。续期钩子会平滑重载 Nginx。
+
+## 流量限额与缓存
+
+更新 FSB 后，合并正式模板中 `/stream/` 开头的限额检查以及 `/_fsb/traffic-quota`、`@fsb_traffic_redirect` 两个 `location`，再运行 `nginx -t` 和 `systemctl reload nginx`。Nginx 在查找缓存前读取 FSB 内存中的限额状态，超限时用备用域名和原始请求 URI 返回 302。缓存分片仍保留在磁盘。配置方式见 [按月限制服务器出站流量](systemd.md#按月限制服务器出站流量)。
+
+验收时可暂时把限额调低至当前 TX 已达到的值，重启 FSB，然后对主域名发起一个已有缓存的 Range 请求。确认响应是 302，`Location` 的路径及查询参数和原链接一致，再恢复正式限额。
+
+每个进入 `/stream/` 的客户端请求都会先发起一次本机 `auth_request`，包括缓存命中以及 FSB 限额设为 `0` 的情况。FSB 无法响应检查时，Nginx 会返回 500，已缓存的分片也会受影响。长期关闭限额的站点可移除 `/stream/` 中的 `auth_request`、`auth_request_set` 和 `error_page 403`，以及两个限额专用 `location`，恢复直接读取缓存。
 
 ## 为什么用 slice 而不是普通 proxy_cache
 

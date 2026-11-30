@@ -10,11 +10,11 @@ import (
 
 type Route struct {
 	Name       string
-	Engine     *gin.Engine
+	Engine     gin.IRoutes
 	MediaIndex mediaindex.Index
 }
 
-func (r *Route) Init(engine *gin.Engine) {
+func (r *Route) Init(engine gin.IRoutes) {
 	r.Engine = engine
 }
 
@@ -22,7 +22,7 @@ type allRoutes struct {
 	log *zap.Logger
 }
 
-func Load(log *zap.Logger, r *gin.Engine, index mediaindex.Index) {
+func Load(log *zap.Logger, r gin.IRoutes, index mediaindex.Index) {
 	log = log.Named("routes")
 	defer log.Sugar().Info("Loaded all API Routes")
 	route := &Route{Name: "/", Engine: r, MediaIndex: index}

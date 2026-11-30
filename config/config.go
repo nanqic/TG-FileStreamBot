@@ -60,6 +60,10 @@ type config struct {
 
 	VideoIndexFile string `envconfig:"VIDEO_INDEX_FILE" default:"video-index.json"`
 
+	TrafficMonthlyLimitGB uint64 `envconfig:"TRAFFIC_MONTHLY_LIMIT_GB" default:"0"`
+	TrafficInterface      string `envconfig:"TRAFFIC_INTERFACE"`
+	TrafficRedirectURL    string `envconfig:"TRAFFIC_REDIRECT_URL"`
+
 	// exit the process after this many consecutive Telegram connection errors
 	// on the same client, so a supervisor (systemd/docker) restarts it. 0 disables.
 	TGErrorExitThreshold int `envconfig:"TG_ERROR_EXIT_THRESHOLD" default:"5"`

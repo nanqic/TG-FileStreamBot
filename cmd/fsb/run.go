@@ -6,6 +6,7 @@ import (
 	"EverythingSuckz/fsb/internal/cache"
 	"EverythingSuckz/fsb/internal/mediaindex"
 	"EverythingSuckz/fsb/internal/routes"
+	"EverythingSuckz/fsb/internal/traffic"
 	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
 	"fmt"
@@ -50,7 +51,13 @@ func runApp(cmd *cobra.Command, args []string) {
 		mainLogger.Fatal("Failed to load video index", zap.Error(err))
 	}
 	mainLogger.Info("Loaded video index", zap.String("file", config.ValueOf.VideoIndexFile), zap.Int("entries", len(index)))
-	router := getRouter(log, index)
+	quota, err := traffic.NewQuota(log.Named("TrafficQuota"), config.ValueOf.TrafficMonthlyLimitGB,
+		config.ValueOf.TrafficInterface, config.ValueOf.TrafficRedirectURL, config.ValueOf.Host)
+	if err != nil {
+		mainLogger.Fatal("Invalid traffic quota configuration", zap.Error(err))
+	}
+	quota.Start(cmd.Context())
+	router := getRouter(log, index, quota)
 
 	mainBot, err := bot.StartClient(log)
 	if err != nil {
@@ -72,7 +79,7 @@ func runApp(cmd *cobra.Command, args []string) {
 	}
 }
 
-func getRouter(log *zap.Logger, index mediaindex.Index) *gin.Engine {
+func getRouter(log *zap.Logger, index mediaindex.Index, quota *traffic.Quota) *gin.Engine {
 	if config.ValueOf.Dev {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -88,6 +95,7 @@ func getRouter(log *zap.Logger, index mediaindex.Index) *gin.Engine {
 			Version: versionString,
 		})
 	})
-	routes.Load(log, router, index)
+	router.GET("/_fsb/traffic-quota", quota.Check)
+	routes.Load(log, router.Group("", quota.Redirect), index)
 	return router
 }
