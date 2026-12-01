@@ -61,6 +61,9 @@ func runApp(cmd *cobra.Command, args []string) {
 
 	mainBot, err := bot.StartClient(log)
 	if err != nil {
+		if utils.IsTGSessionResetError(err) {
+			utils.RemoveSessionFiles(mainLogger)
+		}
 		log.Sugar().Fatalf("Failed to start main bot: %v", err)
 	}
 	cache.InitCache(log)
