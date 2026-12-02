@@ -60,7 +60,7 @@ func runApp(cmd *cobra.Command, args []string) {
 	}
 	quota.Start(cmd.Context())
 	playAuth, err := playauth.New(log.Named("PlayAuth"), config.ValueOf.PlayHMACSecret,
-		config.ValueOf.PlayAuthMode, config.ValueOf.PlayAuthExemptHosts)
+		config.ValueOf.PlayAuthMode, config.ValueOf.PlayAuthExemptHosts, config.ValueOf.PlayAuthExemptSecret)
 	if err != nil {
 		mainLogger.Fatal("Invalid play auth configuration", zap.Error(err))
 	}

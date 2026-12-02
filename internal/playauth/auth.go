@@ -4,6 +4,7 @@ import (
 	"EverythingSuckz/fsb/internal/traffic"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -23,6 +24,8 @@ const (
 	ModeWarn    = "warn"
 	ModeEnforce = "enforce"
 
+	ExemptSecretHeader = "X-FSB-Exempt-Secret"
+
 	clockSkewSeconds = 60
 	sigByteLen       = 16
 )
@@ -35,15 +38,16 @@ var (
 )
 
 type Authorizer struct {
-	log         *zap.Logger
-	secret      []byte
-	mode        string
-	exemptHosts map[string]struct{}
-	now         func() time.Time
+	log          *zap.Logger
+	secret       []byte
+	mode         string
+	exemptHosts  map[string]struct{}
+	exemptSecret []byte
+	now          func() time.Time
 }
 
 // New creates a playback HMAC authorizer. mode must be off, warn, or enforce.
-func New(log *zap.Logger, secret, mode, exemptHosts string) (*Authorizer, error) {
+func New(log *zap.Logger, secret, mode, exemptHosts, exemptSecret string) (*Authorizer, error) {
 	if log == nil {
 		log = zap.NewNop()
 	}
@@ -67,13 +71,18 @@ func New(log *zap.Logger, secret, mode, exemptHosts string) (*Authorizer, error)
 			exempt[host] = struct{}{}
 		}
 	}
+	trimmedExemptSecret := strings.TrimSpace(exemptSecret)
+	if normalizedMode != ModeOff && len(exempt) > 0 && trimmedExemptSecret == "" {
+		return nil, errors.New("PLAY_AUTH_EXEMPT_SECRET is required when PLAY_AUTH_EXEMPT_HOSTS is set")
+	}
 
 	return &Authorizer{
-		log:         log,
-		secret:      []byte(trimmedSecret),
-		mode:        normalizedMode,
-		exemptHosts: exempt,
-		now:         time.Now,
+		log:          log,
+		secret:       []byte(trimmedSecret),
+		mode:         normalizedMode,
+		exemptHosts:  exempt,
+		exemptSecret: []byte(trimmedExemptSecret),
+		now:          time.Now,
 	}, nil
 }
 
@@ -89,12 +98,33 @@ func (a *Authorizer) IsExemptHost(host string) bool {
 	return ok
 }
 
+// IsExemptRequest only trusts requests carrying the configured shared secret header
+// (injected by a trusted proxy such as Cloudflare Transform Rules), optionally restricted
+// to PLAY_AUTH_EXEMPT_HOSTS when configured.
+func (a *Authorizer) IsExemptRequest(req *http.Request) bool {
+	if a == nil || req == nil || len(a.exemptSecret) == 0 {
+		return false
+	}
+	got := req.Header.Get(ExemptSecretHeader)
+	if subtle.ConstantTimeCompare([]byte(got), a.exemptSecret) != 1 {
+		return false
+	}
+	if len(a.exemptHosts) > 0 && !a.IsExemptHost(req.Host) {
+		return false
+	}
+	return true
+}
+
 func (a *Authorizer) SignVideoKey(key string, exp int64) string {
-	return a.sign(fmt.Sprintf("v:%s:%d", key, exp))
+	return signPayload(a.secret, fmt.Sprintf("v:%s:%d", key, exp))
 }
 
 func (a *Authorizer) SignStreamPath(path, hash string, exp int64) string {
-	return a.sign(fmt.Sprintf("s:%s:%s:%d", path, hash, exp))
+	return signPayload(a.secret, fmt.Sprintf("s:%s:%s:%d", path, hash, exp))
+}
+
+func SignStreamPathWithSecret(secret, path, hash string, exp int64) string {
+	return signPayload([]byte(strings.TrimSpace(secret)), fmt.Sprintf("s:%s:%s:%d", path, hash, exp))
 }
 
 func (a *Authorizer) VerifyVideoKey(key, expStr, sig string, now time.Time) (int64, error) {
@@ -107,7 +137,7 @@ func (a *Authorizer) VerifyStreamPath(path, hash, expStr, sig string, now time.T
 
 // VerifyVideoRequest validates /v/:filename requests and returns the parsed exp on success.
 func (a *Authorizer) VerifyVideoRequest(ctx *gin.Context, key string) (int64, bool) {
-	if !a.requiresCheck(ctx.Request.Host) {
+	if !a.requiresCheck(ctx.Request) {
 		return 0, true
 	}
 	exp, err := a.VerifyVideoKey(key, ctx.Query("exp"), ctx.Query("sig"), a.now())
@@ -129,7 +159,7 @@ func (a *Authorizer) VerifyVideoRequest(ctx *gin.Context, key string) (int64, bo
 
 // VerifyStreamRequest validates direct /stream/* requests as defense-in-depth behind Nginx.
 func (a *Authorizer) VerifyStreamRequest(ctx *gin.Context) bool {
-	if !a.requiresCheck(ctx.Request.Host) {
+	if !a.requiresCheck(ctx.Request) {
 		return true
 	}
 	q := ctx.Request.URL.Query()
@@ -154,7 +184,7 @@ func (a *Authorizer) VerifyStreamRequest(ctx *gin.Context) bool {
 // Unauthorized requests return 401 so Nginx does not confuse them with 403 quota redirects.
 func (a *Authorizer) StreamGate(quota *traffic.Quota) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
-		if a.requiresCheck(ctx.Request.Host) {
+		if a.requiresCheck(ctx.Request) {
 			rawURI := strings.TrimSpace(ctx.GetHeader("X-Original-URI"))
 			if rawURI == "" {
 				rawURI = ctx.Request.URL.RequestURI()
@@ -185,12 +215,12 @@ func (a *Authorizer) StreamGate(quota *traffic.Quota) gin.HandlerFunc {
 	}
 }
 
-func (a *Authorizer) requiresCheck(host string) bool {
-	return a != nil && a.mode != ModeOff && !a.IsExemptHost(host)
+func (a *Authorizer) requiresCheck(req *http.Request) bool {
+	return a != nil && a.mode != ModeOff && !a.IsExemptRequest(req)
 }
 
-func (a *Authorizer) sign(payload string) string {
-	mac := hmac.New(sha256.New, a.secret)
+func signPayload(secret []byte, payload string) string {
+	mac := hmac.New(sha256.New, secret)
 	mac.Write([]byte(payload))
 	return hex.EncodeToString(mac.Sum(nil)[:sigByteLen])
 }

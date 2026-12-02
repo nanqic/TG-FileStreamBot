@@ -11,6 +11,12 @@
 
 - 更新 Nginx 模板与文档（`deploy/nginx/fsb-site.conf`、`deploy/nginx/fsb-cache.conf`、`docs/nginx.md`）：`/stream/` 接入 `auth_request /_fsb/stream-gate` 并将 `proxy_cache_key` 剔除 `exp`/`sig` 以共享 1MB 分片缓存，补充 UA 白名单与限频/限速配置。
 
+### Fixed
+
+- 收紧 CDN 免签信任边界：新增 `PLAY_AUTH_EXEMPT_SECRET`，免签请求必须同时携带可信代理注入的 `X-FSB-Exempt-Secret` 请求头（恒定时间比对），防止客户端伪造 `Host` 绕过鉴权。
+- 修复 `PLAY_AUTH_MODE=warn|enforce` 时 Telegram Bot 返回未签名 `/stream/` 失效链接的问题（自动附带 24 小时有效签名）。
+- 为 Nginx `/stream/` 的 `proxy_cache_key` 补充显式字段分隔符（`$scheme://$host$uri?hash=$arg_hash&title=$arg_title&d=$arg_d|$slice_range`），消除拼接歧义。
+
 ## [2026-11-30]
 
 - 支持用 vnStat 按自然月统计公网网卡的出站流量。达到限额后，播放请求和 Nginx 分片缓存请求会以 302 跳转到备用域名，保留路径和查询参数。

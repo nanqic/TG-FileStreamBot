@@ -35,7 +35,7 @@ func streamByFileName(index mediaindex.Index, playAuth *playauth.Authorizer) gin
 		streamPath := indexedStreamPath(config.ValueOf.LogChannelID, key, message)
 		query := ctx.Request.URL.Query()
 		query.Set("hash", hash)
-		if playAuth != nil && playAuth.Enabled() && !playAuth.IsExemptHost(ctx.Request.Host) && exp > 0 {
+		if playAuth != nil && playAuth.Enabled() && !playAuth.IsExemptRequest(ctx.Request) && exp > 0 {
 			query.Set("sig", playAuth.SignStreamPath(streamPath, hash, exp))
 		}
 		ctx.Redirect(http.StatusFound, streamPath+"?"+query.Encode())

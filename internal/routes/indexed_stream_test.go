@@ -38,7 +38,7 @@ func TestIndexedAndLegacyStreamRoutes(t *testing.T) {
 }
 
 func TestStreamRoutesWithPlayAuthEnforce(t *testing.T) {
-	auth, err := playauth.New(zap.NewNop(), "route-secret", playauth.ModeEnforce, "cdn.196212.xyz")
+	auth, err := playauth.New(zap.NewNop(), "route-secret", playauth.ModeEnforce, "cdn.196212.xyz", "exempt-sec")
 	if err != nil {
 		t.Fatalf("playauth.New failed: %v", err)
 	}
@@ -54,6 +54,13 @@ func TestStreamRoutesWithPlayAuthEnforce(t *testing.T) {
 		t.Fatalf("unsigned /v got %d, want 401", res.Code)
 	}
 
+	// Forged exempt host without exempt secret header -> 401
+	resForged := httptest.NewRecorder()
+	router.ServeHTTP(resForged, httptest.NewRequest(http.MethodGet, "http://cdn.196212.xyz/v/missing.mp4", nil))
+	if resForged.Code != http.StatusUnauthorized {
+		t.Fatalf("forged exempt host /v/missing got %d, want 401", resForged.Code)
+	}
+
 	// Valid signature for non-existent key -> proceeds past auth and returns 404
 	exp := time.Now().Add(time.Hour).Unix()
 	sig := auth.SignVideoKey("missing", exp)
@@ -63,11 +70,13 @@ func TestStreamRoutesWithPlayAuthEnforce(t *testing.T) {
 		t.Fatalf("signed /v/missing got %d, want 404", resSigned.Code)
 	}
 
-	// Exempt host without signature -> proceeds past auth and returns 404
+	// Exempt host with valid exempt secret header -> proceeds past auth and returns 404
+	reqExempt := httptest.NewRequest(http.MethodGet, "http://cdn.196212.xyz/v/missing.mp4", nil)
+	reqExempt.Header.Set(playauth.ExemptSecretHeader, "exempt-sec")
 	resExempt := httptest.NewRecorder()
-	router.ServeHTTP(resExempt, httptest.NewRequest(http.MethodGet, "http://cdn.196212.xyz/v/missing.mp4", nil))
+	router.ServeHTTP(resExempt, reqExempt)
 	if resExempt.Code != http.StatusNotFound {
-		t.Fatalf("exempt /v/missing got %d, want 404", resExempt.Code)
+		t.Fatalf("exempt /v/missing with header got %d, want 404", resExempt.Code)
 	}
 
 	// Unsigned /stream -> 401

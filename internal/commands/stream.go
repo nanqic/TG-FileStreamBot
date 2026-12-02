@@ -3,8 +3,10 @@ package commands
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"EverythingSuckz/fsb/config"
+	"EverythingSuckz/fsb/internal/playauth"
 	"EverythingSuckz/fsb/internal/utils"
 
 	"github.com/celestix/gotgproto/dispatcher"
@@ -107,7 +109,7 @@ func sendLink(ctx *ext.Context, u *ext.Update) error {
 		file.ID,
 	)
 	hash := utils.GetShortHash(fullHash)
-	link := fmt.Sprintf("%s/stream/%d?hash=%s", config.ValueOf.Host, messageID, hash)
+	link := buildStreamLink(config.ValueOf.Host, messageID, hash, config.ValueOf.PlayAuthMode, config.ValueOf.PlayHMACSecret, time.Now())
 	text := styling.Code(link)
 	row := tg.KeyboardButtonRow{
 		Buttons: []tg.KeyboardButtonClass{
@@ -152,4 +154,16 @@ func errorText(err error) string {
 		return hint
 	}
 	return fmt.Sprintf("Error - %s", err.Error())
+}
+
+func buildStreamLink(host string, messageID int, hash, mode, secret string, now time.Time) string {
+	streamPath := fmt.Sprintf("/stream/%d", messageID)
+	link := fmt.Sprintf("%s%s?hash=%s", strings.TrimRight(host, "/"), streamPath, hash)
+	normalizedMode := strings.ToLower(strings.TrimSpace(mode))
+	if (normalizedMode == playauth.ModeWarn || normalizedMode == playauth.ModeEnforce) && strings.TrimSpace(secret) != "" {
+		exp := now.Add(24 * time.Hour).Unix()
+		sig := playauth.SignStreamPathWithSecret(secret, streamPath, hash, exp)
+		link = fmt.Sprintf("%s&exp=%d&sig=%s", link, exp, sig)
+	}
+	return link
 }
