@@ -80,7 +80,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-size-mb", type=float, default=float(os.environ.get("UPLOAD_MIN_SIZE_MB", "0")), help="Only upload files at least this size in MB (0 = no floor)")
     parser.add_argument("--max-size-mb", type=float, default=float(os.environ.get("UPLOAD_MAX_SIZE_MB", "0")), help="Only upload files at most this size in MB (0 = no ceiling)")
     parser.add_argument("--limit", type=int, default=0, help="Stop after uploading this many new files (0 = no limit)")
+    parser.add_argument("--sort-by-size", action="store_true", help="Upload smallest files first instead of by name")
     parser.add_argument("--max-retries", type=int, default=8, help="Max retries on transient network errors")
+    parser.add_argument("--retry-base-sec", type=float, default=30.0, help="Retry backoff step in seconds (attempt n waits n*step)")
+    parser.add_argument("--retry-max-sec", type=float, default=180.0, help="Upper bound for a single retry backoff")
+    parser.add_argument("--retry-failed-rounds", type=int, default=2, help="After the queue drains, retry failed files this many extra rounds (0 = off)")
+    parser.add_argument("--failed-list", default="", help="Optional path to write the names still failing at the end")
+    parser.add_argument("--timeout-sec", type=int, default=600, help="Per-upload curl timeout in seconds (raise it for big files on slow links)")
     return parser.parse_args()
 
 
@@ -146,6 +152,9 @@ def upload_one(
     limiter: RateLimiter,
     rename_with_suffix: bool,
     max_retries: int,
+    timeout_sec: int = 600,
+    retry_base_sec: float = 30.0,
+    retry_max_sec: float = 180.0,
 ) -> tuple[dict, float]:
     upload_name = f"{key}{file_path.suffix}" if rename_with_suffix else file_path.name
     transient_errors = 0
@@ -154,13 +163,13 @@ def upload_one(
         limiter.gate_for(chat_id).wait()
         t0 = time.monotonic()
         try:
-            resp = upload_file(api_base, bot_token, chat_id, file_path, upload_filename=upload_name)
+            resp = upload_file(api_base, bot_token, chat_id, file_path, upload_filename=upload_name, timeout_sec=timeout_sec)
         except Exception as exc:
             transient_errors += 1
             if transient_errors > max_retries:
                 raise RuntimeError(f"failed after {max_retries} retries: {exc}") from exc
-            backoff = min(5 * transient_errors, 30)
-            log(f"WARN {file_path.name}: {exc} -> retry {transient_errors}/{max_retries} in {backoff}s")
+            backoff = min(retry_base_sec * transient_errors, retry_max_sec)
+            log(f"WARN {file_path.name}: {exc} -> retry {transient_errors}/{max_retries} in {backoff:.0f}s")
             time.sleep(backoff)
             continue
 
@@ -202,10 +211,14 @@ def main() -> None:
     existing_keys = {k: gid for gid, group in index.items() for k in group}
     index.setdefault(args.chat_id, {})
 
-    files = sorted(
+    files = [
         p for p in video_dir.iterdir()
         if p.is_file() and p.suffix.lower() in DEFAULT_EXTS
-    )
+    ]
+    if args.sort_by_size:
+        files.sort(key=lambda p: (p.stat().st_size, p.name))
+    else:
+        files.sort()
 
     queue: list[tuple[Path, str]] = []
     skipped = 0
@@ -239,7 +252,7 @@ def main() -> None:
     limiter = RateLimiter(args.interval)
     uploaded = 0
     started_at = time.monotonic()
-    failed: list[str] = []
+    failed: list[tuple[Path, str]] = []
     limit_reached = False
     pending: dict = {}
 
@@ -255,7 +268,8 @@ def main() -> None:
         file_path, key = item
         future = pool.submit(
             upload_one, api_base, bot_token, args.chat_id, file_path, key,
-            limiter, args.rename_with_suffix, args.max_retries,
+            limiter, args.rename_with_suffix, args.max_retries, args.timeout_sec,
+            args.retry_base_sec, args.retry_max_sec,
         )
         pending[future] = (file_path, key)
         return True
@@ -272,8 +286,8 @@ def main() -> None:
                 try:
                     resp, elapsed = future.result()
                 except Exception as exc:
-                    failed.append(file_path.name)
-                    log(f"ERROR {file_path.name}: {exc} (skipped; rerun to retry)")
+                    failed.append((file_path, key))
+                    log(f"ERROR {file_path.name}: {exc} (skipped; will retry after the queue drains)")
                     continue
 
                 result = resp["result"]
@@ -302,8 +316,8 @@ def main() -> None:
                         try:
                             resp, elapsed = future.result()
                         except Exception as exc:
-                            failed.append(file_path.name)
-                            log(f"ERROR {file_path.name}: {exc} (skipped; rerun to retry)")
+                            failed.append((file_path, key))
+                            log(f"ERROR {file_path.name}: {exc} (skipped; will retry after the queue drains)")
                             continue
                         result = resp["result"]
                         index.setdefault(str(result["chat"]["id"]), {})[key] = int(result["message_id"])
@@ -314,13 +328,58 @@ def main() -> None:
                 if not submit_next(pool):
                     break
 
+    # Retry failed files in extra rounds so a transient reset on a big file does not
+    # leave it behind for the next manual run.
+    if failed and not limit_reached:
+        remaining_failed = failed
+        for round_no in range(1, args.retry_failed_rounds + 1):
+            if not remaining_failed:
+                break
+            log(
+                f"Retry round {round_no}/{args.retry_failed_rounds}: "
+                f"{len(remaining_failed)} file(s) failed earlier, retrying before giving up."
+            )
+            queue = list(remaining_failed)
+            remaining_failed = []
+            pending = {}
+            with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+                for _ in range(args.concurrency):
+                    if not submit_next(pool):
+                        break
+                while pending:
+                    done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+                    for future in done:
+                        file_path, key = pending.pop(future)
+                        try:
+                            resp, elapsed = future.result()
+                        except Exception as exc:
+                            remaining_failed.append((file_path, key))
+                            log(f"ERROR {file_path.name}: {exc} (still failing after retry round {round_no})")
+                            continue
+                        result = resp["result"]
+                        msg_id = int(result["message_id"])
+                        actual_chat = str(result["chat"]["id"])
+                        index.setdefault(actual_chat, {})[key] = msg_id
+                        existing_keys[key] = actual_chat
+                        uploaded += 1
+                        log(f"RECOVERED {key} -> chat {actual_chat}, msg {msg_id} ({elapsed:.1f}s)")
+                    while len(pending) < args.concurrency:
+                        if not submit_next(pool):
+                            break
+        failed = remaining_failed
+
     if uploaded:
         save_index(index_path, index)
         log(f"Wrote {uploaded} new entries to {index_path}.")
 
+    failed_names = [p.name for p, _ in failed]
+    if args.failed_list and failed_names:
+        Path(args.failed_list).write_text("\n".join(failed_names) + "\n", encoding="utf-8")
+        log(f"Wrote {len(failed_names)} failed file name(s) to {args.failed_list}.")
+
     log(f"Done. Uploaded {uploaded} new files, skipped {skipped}, failed {len(failed)}.")
     if failed:
-        log(f"Failed files ({len(failed)}), rerun to retry: {', '.join(failed)}")
+        log(f"Failed files ({len(failed)}), rerun to retry: {', '.join(failed_names)}")
         sys.exit(1)
 
 
