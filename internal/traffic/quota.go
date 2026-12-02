@@ -216,6 +216,19 @@ func (q *Quota) redirectOrigin(host string) string {
 	return q.target.String()
 }
 
+func (q *Quota) RedirectOrigin(host string) string {
+	if q == nil {
+		return ""
+	}
+	return q.redirectOrigin(host)
+}
+
+func (q *Quota) SetOverLimitForTest(over bool) {
+	if q != nil {
+		q.overLimit.Store(over)
+	}
+}
+
 func (q *Quota) Redirect(ctx *gin.Context) {
 	if origin := q.redirectOrigin(ctx.Request.Host); origin != "" {
 		ctx.Header("Cache-Control", "no-store")

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -180,15 +181,34 @@ func (a *Authorizer) VerifyStreamRequest(ctx *gin.Context) bool {
 	return false
 }
 
+// RedirectWithQuota replaces quota.Redirect on public routes so exempt CDN requests
+// get signed before 302 redirecting to an enforcing backup origin.
+func (a *Authorizer) RedirectWithQuota(quota *traffic.Quota) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		if quota == nil {
+			return
+		}
+		if origin := quota.RedirectOrigin(ctx.Request.Host); origin != "" {
+			targetURI := ctx.Request.URL.RequestURI()
+			if a != nil && a.Enabled() && a.IsExemptRequest(ctx.Request) {
+				targetURI = a.signExemptRedirectURI(targetURI)
+			}
+			ctx.Header("Cache-Control", "no-store")
+			ctx.Header("Location", origin+targetURI)
+			ctx.AbortWithStatus(http.StatusFound)
+		}
+	}
+}
+
 // StreamGate handles Nginx auth_request for /stream/: verify HMAC before checking traffic quota.
 // Unauthorized requests return 401 so Nginx does not confuse them with 403 quota redirects.
 func (a *Authorizer) StreamGate(quota *traffic.Quota) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
+		rawURI := strings.TrimSpace(ctx.GetHeader("X-Original-URI"))
+		if rawURI == "" {
+			rawURI = ctx.Request.URL.RequestURI()
+		}
 		if a.requiresCheck(ctx.Request) {
-			rawURI := strings.TrimSpace(ctx.GetHeader("X-Original-URI"))
-			if rawURI == "" {
-				rawURI = ctx.Request.URL.RequestURI()
-			}
 			parsed, err := url.ParseRequestURI(rawURI)
 			if err == nil {
 				q := parsed.Query()
@@ -208,11 +228,51 @@ func (a *Authorizer) StreamGate(quota *traffic.Quota) gin.HandlerFunc {
 			}
 		}
 		if quota != nil {
-			quota.Check(ctx)
-			return
+			if origin := quota.RedirectOrigin(ctx.Request.Host); origin != "" {
+				targetURI := rawURI
+				if a != nil && a.Enabled() && a.IsExemptRequest(ctx.Request) {
+					targetURI = a.signExemptRedirectURI(rawURI)
+				}
+				ctx.Header("Location", origin+targetURI)
+				ctx.Status(http.StatusForbidden)
+				return
+			}
 		}
 		ctx.Status(http.StatusNoContent)
 	}
+}
+
+func (a *Authorizer) signExemptRedirectURI(rawURI string) string {
+	parsed, err := url.ParseRequestURI(rawURI)
+	if err != nil {
+		return rawURI
+	}
+	q := parsed.Query()
+	if q.Get("exp") != "" && q.Get("sig") != "" {
+		return rawURI
+	}
+	exp := a.now().Add(4 * time.Hour).Unix()
+	switch {
+	case strings.HasPrefix(parsed.Path, "/v/"):
+		filename := strings.TrimPrefix(parsed.Path, "/v/")
+		if filename == "" || strings.Contains(filename, "/") {
+			return rawURI
+		}
+		key := strings.TrimSuffix(filename, filepath.Ext(filename))
+		q.Set("exp", strconv.FormatInt(exp, 10))
+		q.Set("sig", a.SignVideoKey(key, exp))
+	case strings.HasPrefix(parsed.Path, "/stream/"):
+		hash := q.Get("hash")
+		if hash == "" {
+			return rawURI
+		}
+		q.Set("exp", strconv.FormatInt(exp, 10))
+		q.Set("sig", a.SignStreamPath(parsed.Path, hash, exp))
+	default:
+		return rawURI
+	}
+	parsed.RawQuery = q.Encode()
+	return parsed.RequestURI()
 }
 
 func (a *Authorizer) requiresCheck(req *http.Request) bool {

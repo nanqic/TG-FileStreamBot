@@ -4,6 +4,7 @@ import (
 	"EverythingSuckz/fsb/internal/traffic"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"testing"
 	"time"
@@ -151,6 +152,65 @@ func TestStreamGateAndModes(t *testing.T) {
 		router.ServeHTTP(res, req)
 		if res.Code != http.StatusNoContent {
 			t.Fatalf("warn mode got %d, want 204", res.Code)
+		}
+	})
+
+	t.Run("exempt quota redirect signs location for enforcing backup origin", func(t *testing.T) {
+		overQuota, err := traffic.NewQuota(zap.NewNop(), 1, "eth0", "https://backup.196212.xyz", "https://cdn.196212.xyz")
+		if err != nil {
+			t.Fatalf("NewQuota failed: %v", err)
+		}
+		overQuota.SetOverLimitForTest(true)
+
+		auth, _ := New(zap.NewNop(), "sec", ModeEnforce, "cdn.196212.xyz", "proxy-exempt")
+		auth.now = func() time.Time { return now }
+		backupAuth, _ := New(zap.NewNop(), "sec", ModeEnforce, "", "")
+		backupAuth.now = func() time.Time { return now }
+
+		router := gin.New()
+		router.GET("/_fsb/stream-gate", auth.StreamGate(overQuota))
+		router.GET("/v/:filename", auth.RedirectWithQuota(overQuota), func(ctx *gin.Context) {
+			ctx.Status(http.StatusAccepted)
+		})
+
+		// 1. Exempt /stream/* over quota -> 403 with signed full URL
+		reqStream := httptest.NewRequest(http.MethodGet, "http://cdn.196212.xyz/_fsb/stream-gate", nil)
+		reqStream.Header.Set("X-Original-URI", "/stream/42?hash=h1&title=test")
+		reqStream.Header.Set(ExemptSecretHeader, "proxy-exempt")
+		resStream := httptest.NewRecorder()
+		router.ServeHTTP(resStream, reqStream)
+		if resStream.Code != http.StatusForbidden {
+			t.Fatalf("exempt over-quota stream-gate got %d, want 403", resStream.Code)
+		}
+		locStream := resStream.Header().Get("Location")
+		parsedStream, err := url.Parse(locStream)
+		if err != nil {
+			t.Fatalf("parse stream redirect location failed: %v", err)
+		}
+		if parsedStream.Host != "backup.196212.xyz" || parsedStream.Path != "/stream/42" {
+			t.Fatalf("unexpected stream redirect target: %q", locStream)
+		}
+		qs := parsedStream.Query()
+		if _, err := backupAuth.VerifyStreamPath(parsedStream.Path, qs.Get("hash"), qs.Get("exp"), qs.Get("sig"), now); err != nil {
+			t.Fatalf("backup origin rejected stream redirect %q: %v", locStream, err)
+		}
+
+		// 2. Exempt /v/* over quota -> 302 with signed /v/ URL
+		reqV := httptest.NewRequest(http.MethodGet, "http://cdn.196212.xyz/v/S0107.mp4?title=abc", nil)
+		reqV.Header.Set(ExemptSecretHeader, "proxy-exempt")
+		resV := httptest.NewRecorder()
+		router.ServeHTTP(resV, reqV)
+		if resV.Code != http.StatusFound {
+			t.Fatalf("exempt over-quota /v got %d, want 302", resV.Code)
+		}
+		locV := resV.Header().Get("Location")
+		parsedV, err := url.Parse(locV)
+		if err != nil {
+			t.Fatalf("parse /v redirect location failed: %v", err)
+		}
+		qv := parsedV.Query()
+		if _, err := backupAuth.VerifyVideoKey("S0107", qv.Get("exp"), qv.Get("sig"), now); err != nil {
+			t.Fatalf("backup origin rejected /v redirect %q: %v", locV, err)
 		}
 	})
 }

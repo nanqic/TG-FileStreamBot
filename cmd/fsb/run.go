@@ -107,6 +107,6 @@ func getRouter(log *zap.Logger, index mediaindex.Index, quota *traffic.Quota, pl
 	})
 	router.GET("/_fsb/traffic-quota", quota.Check)
 	router.GET("/_fsb/stream-gate", playAuth.StreamGate(quota))
-	routes.Load(log, router.Group("", quota.Redirect), index, playAuth)
+	routes.Load(log, router.Group("", playAuth.RedirectWithQuota(quota)), index, playAuth)
 	return router
 }

@@ -13,6 +13,8 @@
 
 ### Fixed
 
+- 修复免签 CDN 节点触发月度流量超限 302/403 跳转到 `enforce` 备用节点时缺少签名导致 401 的问题（自动补签 4 小时有效 `exp`/`sig`，Nginx `@fsb_traffic_redirect` 直接跳往网关返回的完整 `Location`）。
+- 同步更新 `docs/nginx.md` 升级指南，将缓存与鉴权说明切换至 `/_fsb/stream-gate` 与新版 `proxy_cache_key`。
 - 收紧 CDN 免签信任边界：新增 `PLAY_AUTH_EXEMPT_SECRET`，免签请求必须同时携带可信代理注入的 `X-FSB-Exempt-Secret` 请求头（恒定时间比对），防止客户端伪造 `Host` 绕过鉴权。
 - 修复 `PLAY_AUTH_MODE=warn|enforce` 时 Telegram Bot 返回未签名 `/stream/` 失效链接的问题（自动附带 24 小时有效签名）。
 - 为 Nginx `/stream/` 的 `proxy_cache_key` 补充显式字段分隔符（`$scheme://$host$uri?hash=$arg_hash&title=$arg_title&d=$arg_d|$slice_range`），消除拼接歧义。
