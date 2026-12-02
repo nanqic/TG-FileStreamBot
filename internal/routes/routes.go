@@ -2,6 +2,7 @@ package routes
 
 import (
 	"EverythingSuckz/fsb/internal/mediaindex"
+	"EverythingSuckz/fsb/internal/playauth"
 	"reflect"
 
 	"github.com/gin-gonic/gin"
@@ -12,6 +13,7 @@ type Route struct {
 	Name       string
 	Engine     gin.IRoutes
 	MediaIndex mediaindex.Index
+	PlayAuth   *playauth.Authorizer
 }
 
 func (r *Route) Init(engine gin.IRoutes) {
@@ -22,10 +24,10 @@ type allRoutes struct {
 	log *zap.Logger
 }
 
-func Load(log *zap.Logger, r gin.IRoutes, index mediaindex.Index) {
+func Load(log *zap.Logger, r gin.IRoutes, index mediaindex.Index, playAuth *playauth.Authorizer) {
 	log = log.Named("routes")
 	defer log.Sugar().Info("Loaded all API Routes")
-	route := &Route{Name: "/", Engine: r, MediaIndex: index}
+	route := &Route{Name: "/", Engine: r, MediaIndex: index, PlayAuth: playAuth}
 	route.Init(r)
 	Type := reflect.TypeOf(&allRoutes{log})
 	Value := reflect.ValueOf(&allRoutes{log})

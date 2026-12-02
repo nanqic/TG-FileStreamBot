@@ -1,0 +1,240 @@
+package playauth
+
+import (
+	"EverythingSuckz/fsb/internal/traffic"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
+)
+
+const (
+	ModeOff     = "off"
+	ModeWarn    = "warn"
+	ModeEnforce = "enforce"
+
+	clockSkewSeconds = 60
+	sigByteLen       = 16
+)
+
+var (
+	errMissingParams = errors.New("missing exp or sig")
+	errInvalidExp    = errors.New("invalid exp")
+	errExpired       = errors.New("signature expired")
+	errInvalidSig    = errors.New("invalid signature")
+)
+
+type Authorizer struct {
+	log         *zap.Logger
+	secret      []byte
+	mode        string
+	exemptHosts map[string]struct{}
+	now         func() time.Time
+}
+
+// New creates a playback HMAC authorizer. mode must be off, warn, or enforce.
+func New(log *zap.Logger, secret, mode, exemptHosts string) (*Authorizer, error) {
+	if log == nil {
+		log = zap.NewNop()
+	}
+	normalizedMode := strings.ToLower(strings.TrimSpace(mode))
+	if normalizedMode == "" {
+		normalizedMode = ModeOff
+	}
+	switch normalizedMode {
+	case ModeOff, ModeWarn, ModeEnforce:
+	default:
+		return nil, fmt.Errorf("PLAY_AUTH_MODE must be one of off, warn, enforce (got %q)", mode)
+	}
+	trimmedSecret := strings.TrimSpace(secret)
+	if normalizedMode != ModeOff && trimmedSecret == "" {
+		return nil, errors.New("PLAY_HMAC_SECRET is required when PLAY_AUTH_MODE is warn or enforce")
+	}
+
+	exempt := make(map[string]struct{})
+	for _, raw := range strings.Split(exemptHosts, ",") {
+		if host := normalizeHost(raw); host != "" {
+			exempt[host] = struct{}{}
+		}
+	}
+
+	return &Authorizer{
+		log:         log,
+		secret:      []byte(trimmedSecret),
+		mode:        normalizedMode,
+		exemptHosts: exempt,
+		now:         time.Now,
+	}, nil
+}
+
+func (a *Authorizer) Enabled() bool {
+	return a != nil && a.mode != ModeOff
+}
+
+func (a *Authorizer) IsExemptHost(host string) bool {
+	if a == nil || len(a.exemptHosts) == 0 {
+		return false
+	}
+	_, ok := a.exemptHosts[normalizeHost(host)]
+	return ok
+}
+
+func (a *Authorizer) SignVideoKey(key string, exp int64) string {
+	return a.sign(fmt.Sprintf("v:%s:%d", key, exp))
+}
+
+func (a *Authorizer) SignStreamPath(path, hash string, exp int64) string {
+	return a.sign(fmt.Sprintf("s:%s:%s:%d", path, hash, exp))
+}
+
+func (a *Authorizer) VerifyVideoKey(key, expStr, sig string, now time.Time) (int64, error) {
+	return a.verify(fmt.Sprintf("v:%s:", key), expStr, sig, now)
+}
+
+func (a *Authorizer) VerifyStreamPath(path, hash, expStr, sig string, now time.Time) (int64, error) {
+	return a.verify(fmt.Sprintf("s:%s:%s:", path, hash), expStr, sig, now)
+}
+
+// VerifyVideoRequest validates /v/:filename requests and returns the parsed exp on success.
+func (a *Authorizer) VerifyVideoRequest(ctx *gin.Context, key string) (int64, bool) {
+	if !a.requiresCheck(ctx.Request.Host) {
+		return 0, true
+	}
+	exp, err := a.VerifyVideoKey(key, ctx.Query("exp"), ctx.Query("sig"), a.now())
+	if err == nil {
+		return exp, true
+	}
+	a.log.Warn("Playback auth rejected /v request",
+		zap.String("mode", a.mode),
+		zap.String("host", ctx.Request.Host),
+		zap.String("key", key),
+		zap.Error(err),
+	)
+	if a.mode == ModeWarn {
+		return 0, true
+	}
+	ctx.AbortWithStatus(http.StatusUnauthorized)
+	return 0, false
+}
+
+// VerifyStreamRequest validates direct /stream/* requests as defense-in-depth behind Nginx.
+func (a *Authorizer) VerifyStreamRequest(ctx *gin.Context) bool {
+	if !a.requiresCheck(ctx.Request.Host) {
+		return true
+	}
+	q := ctx.Request.URL.Query()
+	_, err := a.VerifyStreamPath(ctx.Request.URL.Path, q.Get("hash"), q.Get("exp"), q.Get("sig"), a.now())
+	if err == nil {
+		return true
+	}
+	a.log.Warn("Playback auth rejected /stream request",
+		zap.String("mode", a.mode),
+		zap.String("host", ctx.Request.Host),
+		zap.String("path", ctx.Request.URL.Path),
+		zap.Error(err),
+	)
+	if a.mode == ModeWarn {
+		return true
+	}
+	ctx.AbortWithStatus(http.StatusUnauthorized)
+	return false
+}
+
+// StreamGate handles Nginx auth_request for /stream/: verify HMAC before checking traffic quota.
+// Unauthorized requests return 401 so Nginx does not confuse them with 403 quota redirects.
+func (a *Authorizer) StreamGate(quota *traffic.Quota) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		if a.requiresCheck(ctx.Request.Host) {
+			rawURI := strings.TrimSpace(ctx.GetHeader("X-Original-URI"))
+			if rawURI == "" {
+				rawURI = ctx.Request.URL.RequestURI()
+			}
+			parsed, err := url.ParseRequestURI(rawURI)
+			if err == nil {
+				q := parsed.Query()
+				_, err = a.VerifyStreamPath(parsed.Path, q.Get("hash"), q.Get("exp"), q.Get("sig"), a.now())
+			}
+			if err != nil {
+				a.log.Warn("Stream gate rejected request",
+					zap.String("mode", a.mode),
+					zap.String("host", ctx.Request.Host),
+					zap.String("uri", rawURI),
+					zap.Error(err),
+				)
+				if a.mode == ModeEnforce {
+					ctx.AbortWithStatus(http.StatusUnauthorized)
+					return
+				}
+			}
+		}
+		if quota != nil {
+			quota.Check(ctx)
+			return
+		}
+		ctx.Status(http.StatusNoContent)
+	}
+}
+
+func (a *Authorizer) requiresCheck(host string) bool {
+	return a != nil && a.mode != ModeOff && !a.IsExemptHost(host)
+}
+
+func (a *Authorizer) sign(payload string) string {
+	mac := hmac.New(sha256.New, a.secret)
+	mac.Write([]byte(payload))
+	return hex.EncodeToString(mac.Sum(nil)[:sigByteLen])
+}
+
+func (a *Authorizer) verify(prefix, expStr, sig string, now time.Time) (int64, error) {
+	expStr = strings.TrimSpace(expStr)
+	sig = strings.TrimSpace(sig)
+	if expStr == "" || sig == "" {
+		return 0, errMissingParams
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || exp <= 0 {
+		return 0, errInvalidExp
+	}
+	if now.Unix() > exp+clockSkewSeconds {
+		return 0, errExpired
+	}
+	gotBytes, err := hex.DecodeString(sig)
+	if err != nil || len(gotBytes) != sigByteLen {
+		return 0, errInvalidSig
+	}
+	mac := hmac.New(sha256.New, a.secret)
+	mac.Write([]byte(prefix + expStr))
+	expected := mac.Sum(nil)[:sigByteLen]
+	if !hmac.Equal(gotBytes, expected) {
+		return 0, errInvalidSig
+	}
+	return exp, nil
+}
+
+func normalizeHost(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		if parsed, err := url.Parse(trimmed); err == nil {
+			trimmed = parsed.Host
+		}
+	}
+	if host, _, err := net.SplitHostPort(trimmed); err == nil {
+		trimmed = host
+	}
+	trimmed = strings.TrimPrefix(trimmed, "[")
+	trimmed = strings.TrimSuffix(trimmed, "]")
+	return strings.ToLower(strings.TrimSuffix(trimmed, "."))
+}

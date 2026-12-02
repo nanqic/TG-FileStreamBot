@@ -2,9 +2,12 @@ package routes
 
 import (
 	"EverythingSuckz/fsb/internal/mediaindex"
+	"EverythingSuckz/fsb/internal/playauth"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -15,7 +18,7 @@ func TestIndexedAndLegacyStreamRoutes(t *testing.T) {
 	Load(zap.NewNop(), router, mediaindex.Index{
 		"S0001-ld": {ChannelID: 1111111111, MessageID: 42},
 		"00001":    {ChannelID: 2222222222, MessageID: 42},
-	})
+	}, nil)
 	for _, check := range []struct {
 		path string
 		code int
@@ -31,6 +34,47 @@ func TestIndexedAndLegacyStreamRoutes(t *testing.T) {
 		if response.Code != check.code {
 			t.Errorf("%s: got %d, want %d", check.path, response.Code, check.code)
 		}
+	}
+}
+
+func TestStreamRoutesWithPlayAuthEnforce(t *testing.T) {
+	auth, err := playauth.New(zap.NewNop(), "route-secret", playauth.ModeEnforce, "cdn.196212.xyz")
+	if err != nil {
+		t.Fatalf("playauth.New failed: %v", err)
+	}
+	router := gin.New()
+	Load(zap.NewNop(), router, mediaindex.Index{
+		"S0001-ld": {ChannelID: 1111111111, MessageID: 42},
+	}, auth)
+
+	// Missing signature on non-exempt host -> 401
+	res := httptest.NewRecorder()
+	router.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "http://cx.196212.xyz/v/S0001-ld", nil))
+	if res.Code != http.StatusUnauthorized {
+		t.Fatalf("unsigned /v got %d, want 401", res.Code)
+	}
+
+	// Valid signature for non-existent key -> proceeds past auth and returns 404
+	exp := time.Now().Add(time.Hour).Unix()
+	sig := auth.SignVideoKey("missing", exp)
+	resSigned := httptest.NewRecorder()
+	router.ServeHTTP(resSigned, httptest.NewRequest(http.MethodGet, "http://cx.196212.xyz/v/missing.mp4?exp="+strconv.FormatInt(exp, 10)+"&sig="+sig, nil))
+	if resSigned.Code != http.StatusNotFound {
+		t.Fatalf("signed /v/missing got %d, want 404", resSigned.Code)
+	}
+
+	// Exempt host without signature -> proceeds past auth and returns 404
+	resExempt := httptest.NewRecorder()
+	router.ServeHTTP(resExempt, httptest.NewRequest(http.MethodGet, "http://cdn.196212.xyz/v/missing.mp4", nil))
+	if resExempt.Code != http.StatusNotFound {
+		t.Fatalf("exempt /v/missing got %d, want 404", resExempt.Code)
+	}
+
+	// Unsigned /stream -> 401
+	resStream := httptest.NewRecorder()
+	router.ServeHTTP(resStream, httptest.NewRequest(http.MethodGet, "http://cx.196212.xyz/stream/42?hash=abc", nil))
+	if resStream.Code != http.StatusUnauthorized {
+		t.Fatalf("unsigned /stream got %d, want 401", resStream.Code)
 	}
 }
 

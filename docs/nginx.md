@@ -86,6 +86,27 @@ certbot renew --cert-name media.example.com --dry-run --run-deploy-hooks
 
 后台更新分片时，Nginx 不发送 `Range`，FSB 可能回传整文件。模板显式禁用后台更新，并允许并发请求在前台刷新期间读旧片。[Nginx 分片模块的已知限制](https://nginx.org/en/docs/http/ngx_http_slice_module.html#issues)
 
+## 防爬虫、防 CC 与防恶意耗流量
+
+[`deploy/nginx/fsb-cache.conf`](../deploy/nginx/fsb-cache.conf) 与 [`deploy/nginx/fsb-site.conf`](../deploy/nginx/fsb-site.conf) 默认集成了源站侧的防爬虫与防 CC 规则，即使请求绕过 Cloudflare 直连源站（或节点未开橙云代理），也能在 Nginx 层直接拦截并限制单客户端消耗：
+
+- **真实 IP 识别（防伪造）**：通过 `geo $fsb_net_type` 区分本机/内网（`local`）、Cloudflare 回源 IP 段（`cf`）与公网直连（`direct`）。仅当请求来自 Cloudflare 回源段时读取 `CF-Connecting-IP`，直连请求强制使用 `$remote_addr`（避免伪造头绕过限流），本机与内网（如多节点缓存集群通信）豁免限流。
+- **User-Agent 白名单（`403` 拦截）**：仅放行真实浏览器（`Mozilla/5.0`）及常见安卓/iOS 客户端与播放器（`Android`、`Dalvik/`、`dumedia`、`ExoPlayer`、`stagefright`、`okhttp`、`AppleCoreMedia`、`CFNetwork`），阻止 `curl`、`wget`、Python 脚本等自动化遍历工具直接消耗源站流量与 CPU。拦截放在 `server` 块顶层执行，避免触发 `/stream/` 内部 `error_page 403 = @fsb_traffic_redirect` 的限额跳转。
+- **CC 限频与单连接限速（`429` + 限速）**：
+  - `/v/` 等普通入口：`limit_req zone=fsb_api_req burst=20 nodelay`（单 IP 10 req/s）。
+  - `/stream/` 取流入口：`limit_req zone=fsb_stream_req burst=40 nodelay`（单 IP 20 req/s）、`limit_conn fsb_stream_conn 16`（单 IP 最多 16 个并发连接），并设置 `limit_rate_after 8m` + `limit_rate 1500k`（首段 8 MB 全速起播，之后单连接限速 1.5 MB/s，远高于 720p ~800 kbit/s 的码率，不影响正常播放拖动，同时限制单线程满速拉流）。
+
+验收命令：
+
+```bash
+# 1. 默认 curl UA 应直接返回 403
+curl -sI https://media.example.com/v/S0001
+
+# 2. 浏览器 UA 与安卓原生 UA 应正常放行（返回 302 / 200 / 206 等，非 403）
+curl -sI -A "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36" https://media.example.com/v/S0001
+curl -sI -A "Dalvik/2.1.0 (Linux; U; Android 15)" https://media.example.com/v/S0001
+```
+
 ## 验证缓存是否生效
 
 ```bash

@@ -4,6 +4,7 @@ import (
 	"EverythingSuckz/fsb/config"
 	"EverythingSuckz/fsb/internal/bot"
 	"EverythingSuckz/fsb/internal/mediaindex"
+	"EverythingSuckz/fsb/internal/playauth"
 	"EverythingSuckz/fsb/internal/stream"
 	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
@@ -28,21 +29,26 @@ var log *zap.Logger
 func (e *allRoutes) LoadHome(r *Route) {
 	log = e.log.Named("Stream")
 	defer log.Info("Loaded stream route")
-	r.Engine.GET("/stream/:messageID", getStreamRoute)
-	r.Engine.GET("/stream/index/:key", indexedStream(r.MediaIndex))
-	r.Engine.GET("/v/:filename", streamByFileName(r.MediaIndex))
+	r.Engine.GET("/stream/:messageID", getStreamRoute(r.PlayAuth))
+	r.Engine.GET("/stream/index/:key", indexedStream(r.MediaIndex, r.PlayAuth))
+	r.Engine.GET("/v/:filename", streamByFileName(r.MediaIndex, r.PlayAuth))
 }
 
-func getStreamRoute(ctx *gin.Context) {
-	messageID, err := strconv.Atoi(ctx.Param("messageID"))
-	if err != nil {
-		http.Error(ctx.Writer, err.Error(), http.StatusBadRequest)
+func getStreamRoute(playAuth *playauth.Authorizer) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		messageID, err := strconv.Atoi(ctx.Param("messageID"))
+		if err != nil {
+			http.Error(ctx.Writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		streamMessage(ctx, mediaindex.Message{ChannelID: config.ValueOf.LogChannelID, MessageID: messageID}, playAuth)
+	}
+}
+
+func streamMessage(ctx *gin.Context, message mediaindex.Message, playAuth *playauth.Authorizer) {
+	if !playAuth.VerifyStreamRequest(ctx) {
 		return
 	}
-	streamMessage(ctx, mediaindex.Message{ChannelID: config.ValueOf.LogChannelID, MessageID: messageID})
-}
-
-func streamMessage(ctx *gin.Context, message mediaindex.Message) {
 	w := ctx.Writer
 	r := ctx.Request
 	authHash := ctx.Query("hash")

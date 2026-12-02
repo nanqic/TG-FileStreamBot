@@ -5,6 +5,7 @@ import (
 	"EverythingSuckz/fsb/internal/bot"
 	"EverythingSuckz/fsb/internal/cache"
 	"EverythingSuckz/fsb/internal/mediaindex"
+	"EverythingSuckz/fsb/internal/playauth"
 	"EverythingSuckz/fsb/internal/routes"
 	"EverythingSuckz/fsb/internal/traffic"
 	"EverythingSuckz/fsb/internal/types"
@@ -58,7 +59,12 @@ func runApp(cmd *cobra.Command, args []string) {
 		mainLogger.Fatal("Invalid traffic quota configuration", zap.Error(err))
 	}
 	quota.Start(cmd.Context())
-	router := getRouter(log, index, quota)
+	playAuth, err := playauth.New(log.Named("PlayAuth"), config.ValueOf.PlayHMACSecret,
+		config.ValueOf.PlayAuthMode, config.ValueOf.PlayAuthExemptHosts)
+	if err != nil {
+		mainLogger.Fatal("Invalid play auth configuration", zap.Error(err))
+	}
+	router := getRouter(log, index, quota, playAuth)
 
 	mainBot, err := bot.StartClient(log)
 	if err != nil {
@@ -83,7 +89,7 @@ func runApp(cmd *cobra.Command, args []string) {
 	}
 }
 
-func getRouter(log *zap.Logger, index mediaindex.Index, quota *traffic.Quota) *gin.Engine {
+func getRouter(log *zap.Logger, index mediaindex.Index, quota *traffic.Quota, playAuth *playauth.Authorizer) *gin.Engine {
 	if config.ValueOf.Dev {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -100,6 +106,7 @@ func getRouter(log *zap.Logger, index mediaindex.Index, quota *traffic.Quota) *g
 		})
 	})
 	router.GET("/_fsb/traffic-quota", quota.Check)
-	routes.Load(log, router.Group("", quota.Redirect), index)
+	router.GET("/_fsb/stream-gate", playAuth.StreamGate(quota))
+	routes.Load(log, router.Group("", quota.Redirect), index, playAuth)
 	return router
 }

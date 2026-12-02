@@ -1,5 +1,16 @@
 # TG-FileStreamBot 改造更新日志
 
+## [2026-12-02]
+
+### Added
+
+- 新增直连节点播放 HMAC-SHA256 两段式鉴权（`internal/playauth`），支持 `PLAY_AUTH_MODE`（`off` | `warn` | `enforce`）、`PLAY_HMAC_SECRET` 与 `PLAY_AUTH_EXEMPT_HOSTS`（支持对 CDN 域名免鉴权）。
+- 新增 `/_fsb/stream-gate` 内部网关：在查分片缓存前串联 HMAC 验签与月度流量限额检查，验签失败返回 `401` 直接拦截，超限仍返回 `403` 触发备用域名 302 跳转。
+
+### Changed
+
+- 更新 Nginx 模板与文档（`deploy/nginx/fsb-site.conf`、`deploy/nginx/fsb-cache.conf`、`docs/nginx.md`）：`/stream/` 接入 `auth_request /_fsb/stream-gate` 并将 `proxy_cache_key` 剔除 `exp`/`sig` 以共享 1MB 分片缓存，补充 UA 白名单与限频/限速配置。
+
 ## [2026-11-30]
 
 - 支持用 vnStat 按自然月统计公网网卡的出站流量。达到限额后，播放请求和 Nginx 分片缓存请求会以 302 跳转到备用域名，保留路径和查询参数。

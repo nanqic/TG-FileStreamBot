@@ -71,6 +71,10 @@ type config struct {
 	TrafficInterface      string `envconfig:"TRAFFIC_INTERFACE"`
 	TrafficRedirectURL    string `envconfig:"TRAFFIC_REDIRECT_URL"`
 
+	PlayHMACSecret      string `envconfig:"PLAY_HMAC_SECRET"`
+	PlayAuthMode        string `envconfig:"PLAY_AUTH_MODE" default:"off"`
+	PlayAuthExemptHosts string `envconfig:"PLAY_AUTH_EXEMPT_HOSTS"`
+
 	// exit the process after this many consecutive Telegram connection errors
 	// on the same client, so a supervisor (systemd/docker) restarts it. 0 disables.
 	TGErrorExitThreshold int `envconfig:"TG_ERROR_EXIT_THRESHOLD" default:"5"`
