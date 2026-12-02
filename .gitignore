@@ -33,6 +33,6 @@ logs/
 *.log
 
 fsb-linux-amd64
-
-# Windows Telegram Bot API runtime, local state and temporary files
-/telegram-bot-api/
+upload-state.json
+upload-state.json.tmp
+.mtproto-upload-state.json

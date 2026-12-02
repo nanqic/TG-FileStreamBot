@@ -1,63 +1,54 @@
-<h1 align="center">Telegram File Stream Bot</h1>
-<p align="center">
-  </a>
-  <p align="center">
-    <a herf="https://github.com/EverythingSuckz/TG-FileStreamBot">
-        <img src="https://filestream.bot/logo.svg" height="100" width="100" alt="File Stream Bot Logo">
-    </a>
-</p>
-  <p align="center">
-    A Telegram bot to <b>generate direct link</b> for your Telegram files.
-    <br />
-    << <a href="https://filestream.bot/getting-started">Visit docs</a> |  <a href="https://filestream.bot/support">Support</a> >>
-  </p>
-</p>
+# TG-FileStreamBot
 
-## Credits
+Telegram 群组视频直链流媒体服务，配套 MTProto 批量上传与核对工具。
 
-- [@celestix](https://github.com/celestix) for [gotgproto](https://github.com/celestix/gotgproto)
-- [@divyam234](https://github.com/divyam234/teldrive) for his [Teldrive](https://github.com/divyam234/teldrive) Project
-- [@krau](https://github.com/krau) for adding image support
+## 1. 批量上传（MTProto）
 
-## Copyright
+直接通过 MTProto 读取 `fsb.env`（`API_ID` / `API_HASH` / `BOT_TOKEN`）向群组上传大文件，跳过已索引文件，按 512KB 分片上传（带实时进度、分片级断点续传与断线自动重连），每传完一个文件立即写入 `video-index.json`：
 
-Copyright (C) 2026 [EverythingSuckz](https://github.com/EverythingSuckz) under [GNU Affero General Public License](https://www.gnu.org/licenses/agpl-3.0.en.html).
+```powershell
+go run ./scripts/mtproto_upload --dir "D:\upload_manual" --chat-id "-1003976780065" --index "video-index.json" --threads 4
+```
 
-TG-FileStreamBot is Free Software: You can use, study share and improve it at your
-will. Specifically you can redistribute and/or modify it under the terms of the
-[GNU Affero General Public License](https://www.gnu.org/licenses/agpl-3.0.en.html) as
-published by the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version. Also keep in mind that all the forks of this repository MUST BE OPEN-SOURCE and MUST BE UNDER THE SAME LICENSE.
+常用参数：
+- `--dir`：待上传目录（必填）
+- `--chat-id`：目标群组 ID（必填）
+- `--index`：索引文件路径，默认 `video-index.json`
+- `--threads`：单文件并发上传分片线程数，默认 `4`
+- `--interval`：相邻文件发送间隔秒数，默认 `3.5`
+- `--session`：专用上传会话文件，默认 `upload.session`（不占用 `fsb.session`）
+- `--state`：分片断点续传状态文件，默认 `upload-state.json`
+- `--env`：环境变量文件路径，默认 `fsb.env`
 
-## Windows 本地 Telegram Bot API 与批量上传
+## 2. 群组消息核对（只读）
 
-在 Windows 上启动本地 Bot API、向 Telegram 群组单文件/批量上传视频并自动更新 `video-index.json` 的完整步骤，见 [Windows 本地 Bot API 与群组批量上传指南](docs/windows-bot-api.md)。
+使用独立内存会话只读扫描群组历史（不占用或修改 `fsb.session`），用于排查未入库空洞、尾段新消息以及与本地目录比对文件大小：
 
-Linux 服务器部署、索引发布与 `systemd` 管理见 [systemd 部署文档](docs/systemd.md)。
+```powershell
+go run ./scripts/check_group --chat-id "-1003976780065" --dir "D:\upload_manual" --gap-start 28600
+```
 
-HTTPS 反代、分片缓存与证书签发顺序见 [nginx 反代文档](docs/nginx.md)。
+常用参数：
+- `--chat-id`：目标群组 ID（必填）
+- `--dir`：可选，用于核对文件名与字节大小的本地目录
+- `--gap-start`：空洞扫描起始消息 ID，默认 `maxID - 1000`
+- `--index`：索引文件路径，默认 `video-index.json`
+- `--env`：环境变量文件路径，默认 `fsb.env`
 
-## 交叉编译 Linux AMD64 版本
+## 3. 交叉编译 Linux AMD64
 
 ```powershell
 $env:GOOS="linux"; $env:GOARCH="amd64"; $env:CGO_ENABLED="0"; go build -trimpath -ldflags="-s -w -extldflags '-static'" -o fsb-linux-amd64 ./cmd/fsb/
 ```
 
-**命令说明：**
-
-- `$env:GOOS="linux"`：指定目标操作系统为 Linux。
-- `$env:GOARCH="amd64"`：指定目标架构为 x86_64 (AMD64)。
-- `$env:CGO_ENABLED="0"`：禁用 CGo 编译器，确保生成的二进制文件为静态链接，不依赖宿主机环境的 C 库。
-- `-trimpath`：移除文件路径信息，减小二进制文件体积并保护源码结构。
-- `-ldflags="-s -w -extldflags '-static'"`：
-  - `-s`：移除符号表，减小文件体积。
-  - `-w`：移除DWARF调试信息，减小文件体积。
-  - `-extldflags '-static'`：确保链接器使用静态链接选项，生成的二进制文件包含所有依赖库，可直接在目标 Linux 环境运行。
-- `-o tg-fsb-linux-amd64`：指定生成的二进制输出文件名。
-
-编译完成后，若需在当前终端会话中恢复默认的 Windows 编译环境，请执行以下命令清理临时环境变量：
+编译完成后恢复当前终端的 Windows 环境变量：
 
 ```powershell
-Remove-Item Env:\GOOS, Env:\GOARCH -ErrorAction SilentlyContinue
-
+Remove-Item Env:\GOOS, Env:\GOARCH, Env:\CGO_ENABLED -ErrorAction SilentlyContinue
 ```
+
+## 4. 部署与配置文档
+
+- [systemd 部署文档](docs/systemd.md)：Linux 服务器部署、索引发布与 `systemd` 管理
+- [nginx 反代文档](docs/nginx.md)：HTTPS 反代、分片缓存与证书签发顺序
+- 配置模板：[fsb.sample.env](fsb.sample.env)、[video-index.example.json](video-index.example.json)
