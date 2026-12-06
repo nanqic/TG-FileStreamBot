@@ -7,7 +7,7 @@ import (
 	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
 	"net/http"
-	"path/filepath"
+	"path"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -16,7 +16,7 @@ import (
 func streamByFileName(index mediaindex.Index, playAuth *playauth.Authorizer) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		filename := ctx.Param("filename")
-		key := strings.TrimSuffix(filename, filepath.Ext(filename))
+		key := strings.TrimSuffix(filename, path.Ext(filename))
 		if _, ok := playAuth.VerifyVideoRequest(ctx, key); !ok {
 			return
 		}

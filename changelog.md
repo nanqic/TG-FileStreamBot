@@ -4,8 +4,8 @@
 
 ### Changed
 
-- `/v/:filename` 改为直接流式输出媒体内容（不再 `302` 重定向至 `/stream/`），并新增 `HEAD /v/:filename` 支持。
-- `/_fsb/stream-gate` 新增 `/v/` 路径 HMAC 验签，Nginx 正式模板扩展为 `location ~ ^/(?:v|stream)/` 共享 1MB 分片缓存与流量限额网关，同步更新 `docs/nginx.md`。
+- `/v/:filename` 改为直接流式输出媒体内容（不再 `302` 重定向至 `/stream/`），全量流路由支持 `HEAD` 请求并输出强 `ETag`，越界 `Range` 规范返回 `416`。
+- `/_fsb/stream-gate` 新增 `/v/` 路径 HMAC 验签并静默高频探针访问日志；Nginx 模板新增 `upstream fsb_backend` 长连接池、单处 `$fsb_exempt_secret` 开关及 `proxy_cache_key` 路径/参数归一化规则，同步更新 `docs/nginx.md` 与 `docs/systemd.md`（巡检改用签名 `HEAD` 请求、补充同键换源清缓存脚本）。
 
 ## [2026-12-02]
 

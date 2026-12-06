@@ -97,7 +97,7 @@ systemctl restart fsb
 
 - 播放键须全局唯一。保留前导零和画质后缀，例如 `00001`、`S0001-ld`。接口支持 `/v/S0001` 和 `/v/S0001.mp4`。
 - 上传成功后找到 `result.chat.id` 对应的群组，在该组下添加播放键，值填 `result.message_id`。群组须为超级群组或频道。主 bot 和所有取流 worker 都需要能读取索引中的群组及对应消息。
-- `LOG_CHANNEL` 继续负责 Bot 转发和旧版 `/stream/<消息ID>?hash=...` 链接。两个群组共用 `/v/<播放键>`。对于当前服务器的 `LOG_CHANNEL`，仍重定向到原来的 `/stream/<消息ID>`，沿用原缓存键。其他群组的视频通过 `/stream/index/<播放键>` 使用同一套 Nginx 分片缓存。若原来第二个群组也发过旧式直链，需由原入口保留兼容或更新为 `/v/` 地址。
+- `LOG_CHANNEL` 继续负责 Bot 转发和旧版 `/stream/<消息ID>?hash=...` 链接。两个群组共用 `/v/<播放键>`，直接以 `200` / `206` 流式输出（含 `HEAD` 支持）并共用同一套 Nginx 分片缓存；同时兼容旧版 `/stream/index/<播放键>` 直链。
 - 服务启动时把索引一次性加载到内存。索引缺失、格式错误、群组 ID 重复或播放键冲突会阻止启动。需要先单独运行转发命令时，可以用有效的空索引 `{}`。
 
 
@@ -112,7 +112,7 @@ systemctl restart fsb
 journalctl -u fsb -n 30 --no-pager
 ```
 
-从每个群组选一个样片，通过相同的 `/v/<播放键>` 接口验播。反代如果使用路径规则，需要把 `/v/` 和 `/stream/` 都转给 FSB。后续上传新视频只需发布更新后的索引并重启。
+从每个群组选一个样片，通过相同的 `/v/<播放键>` 接口验播。反代如果使用路径规则，需要把 `/v/` 和 `/stream/` 都转给 FSB。后续上传新视频只需发布更新后的索引并重启；若覆盖替换了**已有**播放键对应的视频，开启了 Nginx 分片缓存的节点还需按 [同播放键换源时清理旧分片缓存](nginx.md#同播放键换源时清理旧分片缓存) 清理该键的旧分片。
 
 Docker Compose 使用此仓库构建镜像，并只读挂载项目目录下的 `video-index.json`。本地以文件替换方式更新索引后，用 `docker compose up -d --force-recreate` 重新挂载。
 
@@ -201,11 +201,12 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o fsb-linux-amd64 ./cmd/fsb
 
 ## 可选：外部巡检
 
-可选的 systemd timer 会定期探测一个已知可用的 `/v/<key>`。此路由使用文件元数据生成 302 跳转，巡检停在跳转前，因此可以发现取元数据失败，无法验证实际视频字节能否取回。
+可选的 systemd timer 会定期对已知可用的 `/v/<key>` 发送 `HEAD` 请求（若配置了 `PLAY_HMAC_SECRET` 会自动计算短期签名以兼容 `PLAY_AUTH_MODE=enforce`）。`HEAD` 仅触发元数据获取而不拉取视频流字节，因此可低开销发现 Telegram 连接异常或取元数据失败。
 
 | 巡检结果 | 含义 | 脚本操作 |
 | --- | --- | --- |
-| `2xx / 3xx` | 探测成功，正常播放键通常返回 302 | 退出 |
+| `2xx / 3xx` | 探测成功（正常返回 `200`，流量超限节点返回 `302`） | 退出 |
+| `401` | 鉴权未通过，检查 `fsb.env` 中的 `PLAY_HMAC_SECRET` 读取权限或格式 | 记录，不重启 |
 | `404` | 索引缺少播放键或 Telegram 消息已删除 | 记录，检查播放键 |
 | `503` | `IsTGConnectionError` 匹配，内置自愈也使用这一判断并按 bot 计数 | 重启 |
 | 其他 `5xx` 或连接失败 | 其他取元数据错误，或本机探测连接失败、超时 | 重启 |
@@ -217,13 +218,24 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o fsb-linux-amd64 ./cmd/fsb
 
 ```bash
 #!/bin/sh
-# 保留 /v/ 的状态码，避免拉取视频内容。
-if ! code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 'http://127.0.0.1:8080/v/S0003'); then
+# 发送 HEAD 请求校验 /v/ 元数据，避免拉取整部视频导致超时误重启；
+# 若配置了 PLAY_HMAC_SECRET，自动附带短期签名以兼容 PLAY_AUTH_MODE=enforce。
+key="S0003"
+url="http://127.0.0.1:8080/v/$key"
+secret=$(sed -n 's/^[[:space:]]*PLAY_HMAC_SECRET=[[:space:]]*//p' /opt/fsb/fsb.env 2>/dev/null | tr -d '\r"'"'" | tail -n 1)
+if [ -n "$secret" ]; then
+    exp=$(( $(date +%s) + 300 ))
+    sig=$(printf 'v:%s:%s' "$key" "$exp" | openssl dgst -sha256 -hmac "$secret" | awk '{print substr($NF,1,32)}')
+    url="$url?exp=$exp&sig=$sig"
+fi
+
+if ! code=$(curl -sSI -o /dev/null -w '%{http_code}' --max-time 20 "$url"); then
     code=000
 fi
 
 case "$code" in
     2??|3??) exit 0 ;;
+    401) echo 'fsb healthcheck: unauthorized (HTTP 401), check PLAY_HMAC_SECRET in fsb.env' ;;
     404) echo 'fsb healthcheck: video missing (HTTP 404), check the playback key' ;;
     000|5??)
         echo "fsb healthcheck failed (HTTP $code), restarting"

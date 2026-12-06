@@ -55,11 +55,11 @@ certbot renew --cert-name media.example.com --dry-run --run-deploy-hooks
 
 ## 流量限额与缓存
 
-更新 FSB 后，合并正式模板中 `location ~ ^/(?:v|stream)/` 的网关检查（`auth_request /_fsb/stream-gate`、`proxy_cache_key`）以及 `/_fsb/stream-gate`、`@fsb_traffic_redirect` 两个 `location`，再运行 `nginx -t` 和 `systemctl reload nginx`。Nginx 在查找缓存前调用 `/_fsb/stream-gate` 完成 HMAC 验签（未授权返回 `401` 直接拦截，不触发限额跳转）并读取 FSB 内存中的限额状态；超限时由 FSB 返回 `403` 与完整的 `Location`（免签 CDN 请求在跳转至强制鉴权备用节点前会自动补签），再经 `@fsb_traffic_redirect` 以 `302` 跳往备用域名。缓存分片仍保留在磁盘。配置方式见 [按月限制服务器出站流量](systemd.md#按月限制服务器出站流量)。
+更新 FSB 后，同步更新 `/etc/nginx/conf.d/fsb-cache.conf`（新增 `upstream fsb_backend` 长连接池与缓存键归一化 `map`），并合并正式模板 `deploy/nginx/fsb-site.conf` 中顶部的 `set $fsb_exempt_secret`、`location ~ ^/(?:v|stream)/` 网关检查（`auth_request /_fsb/stream-gate`、`proxy_cache_key`）以及 `/_fsb/stream-gate`、`@fsb_traffic_redirect` 两个 `location`，再运行 `nginx -t` 和 `systemctl reload nginx`。Nginx 在查找缓存前调用 `/_fsb/stream-gate` 完成 HMAC 验签（未授权返回 `401` 直接拦截，不触发限额跳转）并读取 FSB 内存中的限额状态；超限时由 FSB 返回 `403` 与完整的 `Location`（免签 CDN 请求在跳转至强制鉴权备用节点前会自动补签），再经 `@fsb_traffic_redirect` 以 `302` 跳往备用域名。缓存分片仍保留在磁盘。配置方式见 [按月限制服务器出站流量](systemd.md#按月限制服务器出站流量)。
 
 验收时可暂时把限额调低至当前 TX 已达到的值，重启 FSB，然后对主域名发起一个已有缓存的 Range 请求。确认响应是 302，`Location` 的路径及查询参数和原链接一致（免签 CDN 还会附带 `exp` 与 `sig`），再恢复正式限额。
 
-每个进入 `/v/` 或 `/stream/` 的客户端请求都会先发起一次本机 `auth_request /_fsb/stream-gate`（透传 `X-Original-URI` 与 `X-FSB-Exempt-Secret`；直连专属节点应将该请求头设为 `""` 剥离客户端伪造头），包括缓存命中以及 FSB 限额设为 `0` 的情况。FSB 无法响应检查时，Nginx 会返回 500，已缓存的分片也会受影响。只有**同时关闭**流量限额且 `PLAY_AUTH_MODE=off` 的站点，才可移除 `location ~ ^/(?:v|stream)/` 中的 `auth_request`、`auth_request_set` 和 `error_page 403` 及相关专用 `location`，恢复直接读取缓存。
+每个进入 `/v/` 或 `/stream/` 的客户端请求都会先发起一次本机 `auth_request /_fsb/stream-gate`（通过 `upstream fsb_backend` HTTP/1.1 长连接复用，透传 `X-Original-URI` 与 `$fsb_exempt_secret`；**直连专属节点务必将 `server` 块顶部的 `set $fsb_exempt_secret` 改为 `""` 剥离客户端伪造头**），包括缓存命中以及 FSB 限额设为 `0` 的情况。FSB 无法响应检查时，Nginx 会返回 500，已缓存的分片也会受影响。只有**同时关闭**流量限额且 `PLAY_AUTH_MODE=off` 的站点，才可移除 `location ~ ^/(?:v|stream)/` 中的 `auth_request`、`auth_request_set` 和 `error_page 403` 及相关专用 `location`，恢复直接读取缓存。
 
 ## 为什么用 slice 而不是普通 proxy_cache
 
@@ -70,14 +70,15 @@ certbot renew --cert-name media.example.com --dry-run --run-deploy-hooks
 | 参数 | 作用 |
 | --- | --- |
 | `slice 1m` | 分片粒度。1 MB 足够细，40 GB 缓存约能放 4 万个片 |
-| `proxy_cache_key "$scheme://$host$uri?hash=$arg_hash&title=$arg_title&d=$arg_d\|$slice_range"` | 显式分隔并保留 `hash`/`title`/`d`，剔除 `exp`/`sig` 使已验签请求共享 1 MB 分片缓存并避免拼接歧义 |
+| `upstream fsb_backend` (`keepalive 32`) | 复用本机 `127.0.0.1:8080` 长连接，避免每个 1 MB 分片调用 `stream-gate` 时频繁建连堆积 `TIME_WAIT` |
+| `proxy_cache_key "fsb\|$fsb_cache_uri?hash=$fsb_cache_hash&title=$arg_title&d=$fsb_cache_dl\|$slice_range"` | 归一化 `/v/<key>[.<ext>]` 路径与参数并剔除 `exp`/`sig`，让 `/v/S0001` 与 `/v/S0001.mp4` 共享缓存，防止随机后缀或无效参数穿透缓存 |
 | `proxy_cache_lock on` | 同一片并发请求只回源一次，避免一群人同时看同一部片把 Telegram 打满 |
 | `proxy_cache_lock_timeout 30s` | **不要用默认的 5s**。Telegram 回源 1 MB 经常超过 5 秒，超时后等待者会绕过锁各自回源，锁就白开了 |
 | `proxy_cache_use_stale ... updating` | 首个刷新请求携带 Range 回源，并发请求可先读旧片。遇到配置中列出的上游故障时也可回退到旧片 |
 | `proxy_cache_background_update off` | 分片更新保留 Range，见下面的已知限制 |
 | `proxy_cache_valid 200 206 7d` | 成功响应的缓存新鲜期为 7 天，磁盘空间不足时可能提前淘汰 |
 | `proxy_set_header Accept-Encoding ""` | 上游若压缩，slice 的字节区间会错位，必须清掉 |
-| `proxy_buffering` | `/stream/` 显式开启缓冲以写入缓存，其他路径直接透传 |
+| `proxy_buffering` | `/v/` 与 `/stream/` 显式开启缓冲以写入缓存，其他路径直接透传 |
 | 5xx 不进缓存 | 模板只写了 `proxy_cache_valid 200 206 7d` 和 `404 416 1m`，5xx 交给 `use_stale` 处理，避免把错误页缓存下来 |
 
 容量按 `max_size` 控制，超出后按 LRU 淘汰；`inactive=7d` 表示 7 天没被访问的片会被清理。
@@ -134,6 +135,26 @@ awk '{for(i=1;i<=NF;i++) if ($i ~ /^cache=/) c[$i]++} END {for (k in c) print k,
 ```
 
 如果前面还有 Cloudflare、又直接在浏览器里测，看到的 `X-Cache-Status` 可能是 CDN 缓存里的旧值；验证 origin 缓存要绕过 CDN 直连，例如 `curl --resolve media.example.com:443:<origin-ip> ...`。
+
+### 同播放键换源时清理旧分片缓存
+
+新增播放键无需清缓存。若重传并覆盖替换了 `video-index.json` 中**已有**播放键对应的视频（例如修复画质后把 `S0001` 指向新消息），尽管 FSB 输出的强 `ETag` 会阻止 Nginx 将新旧文件分片混拼，仍建议在替换索引并重启 FSB 后清理该播放键在磁盘中的旧分片（按 MD5 路径直接定位删除，耗时毫秒级且无需扫描整个缓存目录或重载 Nginx）：
+
+```bash
+python3 -c '
+import hashlib, os, sys
+for key in sys.argv[1:]:
+    removed = 0
+    for i in range(4096):
+        k = f"fsb|/v/{key}?hash=&title=&d=|bytes={i*1048576}-{(i+1)*1048576-1}"
+        h = hashlib.md5(k.encode()).hexdigest()
+        p = f"/var/cache/nginx/fsb/{h[-1]}/{h[-3:-1]}/{h}"
+        if os.path.exists(p):
+            os.remove(p)
+            removed += 1
+    print(f"{key}: removed {removed} cached slices")
+' S0001 S0001-ld
+```
 
 ## 缓存能解决什么、不能解决什么
 

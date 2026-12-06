@@ -121,6 +121,9 @@ func TestStreamByFileNameServesDirectStreamHeaders(t *testing.T) {
 	if got := resFull.Header().Get("Accept-Ranges"); got != "bytes" {
 		t.Fatalf("Accept-Ranges = %q, want bytes", got)
 	}
+	if got := resFull.Header().Get("ETag"); got != `"3e7-1000"` {
+		t.Fatalf("ETag = %q, want \"3e7-1000\"", got)
+	}
 	if got := resFull.Header().Get("Content-Type"); got != "video/mp4" {
 		t.Fatalf("Content-Type = %q, want video/mp4", got)
 	}
@@ -147,5 +150,17 @@ func TestStreamByFileNameServesDirectStreamHeaders(t *testing.T) {
 	}
 	if got := resRange.Header().Get("Content-Length"); got != "1024" {
 		t.Fatalf("Content-Length = %q, want 1024", got)
+	}
+
+	// Out-of-bounds Range request -> 416 Range Not Satisfiable with Content-Range: bytes */4096
+	reqInvalidRange := httptest.NewRequest(http.MethodGet, "/v/S0001-ld", nil)
+	reqInvalidRange.Header.Set("Range", "bytes=8192-9000")
+	resInvalidRange := httptest.NewRecorder()
+	router.ServeHTTP(resInvalidRange, reqInvalidRange)
+	if resInvalidRange.Code != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("out-of-bounds Range got %d, want 416", resInvalidRange.Code)
+	}
+	if got := resInvalidRange.Header().Get("Content-Range"); got != "bytes */4096" {
+		t.Fatalf("416 Content-Range = %q, want bytes */4096", got)
 	}
 }

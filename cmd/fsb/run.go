@@ -95,8 +95,14 @@ func getRouter(log *zap.Logger, index mediaindex.Index, quota *traffic.Quota, pl
 	} else {
 		gin.SetMode(gin.ReleaseMode)
 	}
-	router := gin.Default()
-	router.Use(gin.ErrorLogger())
+	router := gin.New()
+	router.Use(
+		gin.LoggerWithConfig(gin.LoggerConfig{
+			SkipPaths: []string{"/_fsb/stream-gate", "/_fsb/traffic-quota"},
+		}),
+		gin.Recovery(),
+		gin.ErrorLogger(),
+	)
 	router.GET("/", func(ctx *gin.Context) {
 		ctx.JSON(http.StatusOK, types.RootResponse{
 			Message: "Server is running.",

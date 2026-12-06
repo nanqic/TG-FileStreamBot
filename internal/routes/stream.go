@@ -13,7 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"path/filepath"
+	"path"
 	"strconv"
 	"strings"
 
@@ -25,15 +25,19 @@ import (
 )
 
 var (
-	log           *zap.Logger
+	log           = zap.NewNop()
 	fetchFileFunc = fetchFile
 )
 
 func (e *allRoutes) LoadHome(r *Route) {
 	log = e.log.Named("Stream")
 	defer log.Info("Loaded stream route")
-	r.Engine.GET("/stream/:messageID", getStreamRoute(r.PlayAuth))
-	r.Engine.GET("/stream/index/:key", indexedStream(r.MediaIndex, r.PlayAuth))
+	msgHandler := getStreamRoute(r.PlayAuth)
+	r.Engine.GET("/stream/:messageID", msgHandler)
+	r.Engine.HEAD("/stream/:messageID", msgHandler)
+	idxHandler := indexedStream(r.MediaIndex, r.PlayAuth)
+	r.Engine.GET("/stream/index/:key", idxHandler)
+	r.Engine.HEAD("/stream/index/:key", idxHandler)
 	videoHandler := streamByFileName(r.MediaIndex, r.PlayAuth)
 	r.Engine.GET("/v/:filename", videoHandler)
 	r.Engine.HEAD("/v/:filename", videoHandler)
@@ -96,7 +100,7 @@ func serveFileStream(ctx *gin.Context, file *types.File, worker *bot.Worker) {
 		title = strings.ReplaceAll(title, "\r", "")
 		title = strings.ReplaceAll(title, "\n", "")
 
-		ext := filepath.Ext(file.FileName)
+		ext := path.Ext(file.FileName)
 		if ext != "" && !strings.HasSuffix(strings.ToLower(title), strings.ToLower(ext)) {
 			filename = title + ext
 		} else {
@@ -126,32 +130,41 @@ func serveFileStream(ctx *gin.Context, file *types.File, worker *bot.Worker) {
 			return
 		}
 		fileBytes := result.GetBytes()
-		ctx.Header("Content-Disposition", fmt.Sprintf("%s; filename=\"%s\"", disposition, filename))
-		if r.Method != "HEAD" {
-			ctx.Data(http.StatusOK, file.MimeType, fileBytes)
+		mimeType := file.MimeType
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
 		}
+		ctx.Header("ETag", fmt.Sprintf(`"%x-%x"`, uint64(file.ID), uint64(len(fileBytes))))
+		ctx.Header("Content-Type", mimeType)
+		ctx.Header("Content-Length", strconv.Itoa(len(fileBytes)))
+		ctx.Header("Content-Disposition", fmt.Sprintf("%s; filename=\"%s\"", disposition, filename))
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		ctx.Data(http.StatusOK, mimeType, fileBytes)
 		return
 	}
 
-	ctx.Header("Accept-Ranges", "bytes")
 	var start, end int64
+	statusCode := http.StatusOK
 	rangeHeader := r.Header.Get("Range")
 
 	if rangeHeader == "" {
 		start = 0
 		end = file.FileSize - 1
-		w.WriteHeader(http.StatusOK)
 	} else {
-		ranges, err := range_parser.Parse(file.FileSize, r.Header.Get("Range"))
+		ranges, err := range_parser.Parse(file.FileSize, rangeHeader)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			ctx.Header("Content-Range", fmt.Sprintf("bytes */%d", file.FileSize))
+			http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
 		start = ranges[0].Start
 		end = ranges[0].End
 		ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, file.FileSize))
-		log.Info("Content-Range", zap.Int64("start", start), zap.Int64("end", end), zap.Int64("fileSize", file.FileSize))
-		w.WriteHeader(http.StatusPartialContent)
+		log.Debug("Content-Range", zap.Int64("start", start), zap.Int64("end", end), zap.Int64("fileSize", file.FileSize))
+		statusCode = http.StatusPartialContent
 	}
 
 	contentLength := end - start + 1
@@ -161,12 +174,14 @@ func serveFileStream(ctx *gin.Context, file *types.File, worker *bot.Worker) {
 		mimeType = "application/octet-stream"
 	}
 
+	ctx.Header("Accept-Ranges", "bytes")
+	ctx.Header("ETag", fmt.Sprintf(`"%x-%x"`, uint64(file.ID), uint64(file.FileSize)))
 	ctx.Header("Content-Type", mimeType)
 	ctx.Header("Content-Length", strconv.FormatInt(contentLength, 10))
-
 	ctx.Header("Content-Disposition", fmt.Sprintf("%s; filename=\"%s\"", disposition, filename))
+	w.WriteHeader(statusCode)
 
-	if r.Method != "HEAD" {
+	if r.Method != http.MethodHead {
 		pipe, err := stream.NewStreamPipe(ctx, worker.Client, file.Location, start, end, log)
 		if err != nil {
 			log.Error("Failed to create stream pipe", zap.Error(err))

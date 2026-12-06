@@ -11,7 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"path/filepath"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -252,15 +252,15 @@ func (a *Authorizer) StreamGate(quota *traffic.Quota) gin.HandlerFunc {
 	}
 }
 
-func extractVideoKey(path string) (string, bool) {
-	if !strings.HasPrefix(path, "/v/") {
+func extractVideoKey(urlPath string) (string, bool) {
+	if !strings.HasPrefix(urlPath, "/v/") {
 		return "", false
 	}
-	filename := strings.TrimPrefix(path, "/v/")
+	filename := strings.TrimPrefix(urlPath, "/v/")
 	if filename == "" || strings.Contains(filename, "/") {
 		return "", false
 	}
-	key := strings.TrimSuffix(filename, filepath.Ext(filename))
+	key := strings.TrimSuffix(filename, path.Ext(filename))
 	if key == "" {
 		return "", false
 	}
