@@ -32,10 +32,11 @@ const (
 )
 
 var (
-	errMissingParams = errors.New("missing exp or sig")
-	errInvalidExp    = errors.New("invalid exp")
-	errExpired       = errors.New("signature expired")
-	errInvalidSig    = errors.New("invalid signature")
+	errMissingParams    = errors.New("missing exp or sig")
+	errInvalidExp       = errors.New("invalid exp")
+	errExpired          = errors.New("signature expired")
+	errInvalidSig       = errors.New("invalid signature")
+	errInvalidVideoPath = errors.New("invalid video path")
 )
 
 type Authorizer struct {
@@ -200,7 +201,7 @@ func (a *Authorizer) RedirectWithQuota(quota *traffic.Quota) gin.HandlerFunc {
 	}
 }
 
-// StreamGate handles Nginx auth_request for /stream/: verify HMAC before checking traffic quota.
+// StreamGate handles Nginx auth_request for /v/ and /stream/: verify HMAC before checking traffic quota.
 // Unauthorized requests return 401 so Nginx does not confuse them with 403 quota redirects.
 func (a *Authorizer) StreamGate(quota *traffic.Quota) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
@@ -212,7 +213,16 @@ func (a *Authorizer) StreamGate(quota *traffic.Quota) gin.HandlerFunc {
 			parsed, err := url.ParseRequestURI(rawURI)
 			if err == nil {
 				q := parsed.Query()
-				_, err = a.VerifyStreamPath(parsed.Path, q.Get("hash"), q.Get("exp"), q.Get("sig"), a.now())
+				if strings.HasPrefix(parsed.Path, "/v/") {
+					key, ok := extractVideoKey(parsed.Path)
+					if !ok {
+						err = errInvalidVideoPath
+					} else {
+						_, err = a.VerifyVideoKey(key, q.Get("exp"), q.Get("sig"), a.now())
+					}
+				} else {
+					_, err = a.VerifyStreamPath(parsed.Path, q.Get("hash"), q.Get("exp"), q.Get("sig"), a.now())
+				}
 			}
 			if err != nil {
 				a.log.Warn("Stream gate rejected request",
@@ -242,6 +252,21 @@ func (a *Authorizer) StreamGate(quota *traffic.Quota) gin.HandlerFunc {
 	}
 }
 
+func extractVideoKey(path string) (string, bool) {
+	if !strings.HasPrefix(path, "/v/") {
+		return "", false
+	}
+	filename := strings.TrimPrefix(path, "/v/")
+	if filename == "" || strings.Contains(filename, "/") {
+		return "", false
+	}
+	key := strings.TrimSuffix(filename, filepath.Ext(filename))
+	if key == "" {
+		return "", false
+	}
+	return key, true
+}
+
 func (a *Authorizer) signExemptRedirectURI(rawURI string) string {
 	parsed, err := url.ParseRequestURI(rawURI)
 	if err != nil {
@@ -254,11 +279,10 @@ func (a *Authorizer) signExemptRedirectURI(rawURI string) string {
 	exp := a.now().Add(4 * time.Hour).Unix()
 	switch {
 	case strings.HasPrefix(parsed.Path, "/v/"):
-		filename := strings.TrimPrefix(parsed.Path, "/v/")
-		if filename == "" || strings.Contains(filename, "/") {
+		key, ok := extractVideoKey(parsed.Path)
+		if !ok {
 			return rawURI
 		}
-		key := strings.TrimSuffix(filename, filepath.Ext(filename))
 		q.Set("exp", strconv.FormatInt(exp, 10))
 		q.Set("sig", a.SignVideoKey(key, exp))
 	case strings.HasPrefix(parsed.Path, "/stream/"):

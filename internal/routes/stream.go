@@ -24,14 +24,19 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-var log *zap.Logger
+var (
+	log           *zap.Logger
+	fetchFileFunc = fetchFile
+)
 
 func (e *allRoutes) LoadHome(r *Route) {
 	log = e.log.Named("Stream")
 	defer log.Info("Loaded stream route")
 	r.Engine.GET("/stream/:messageID", getStreamRoute(r.PlayAuth))
 	r.Engine.GET("/stream/index/:key", indexedStream(r.MediaIndex, r.PlayAuth))
-	r.Engine.GET("/v/:filename", streamByFileName(r.MediaIndex, r.PlayAuth))
+	videoHandler := streamByFileName(r.MediaIndex, r.PlayAuth)
+	r.Engine.GET("/v/:filename", videoHandler)
+	r.Engine.HEAD("/v/:filename", videoHandler)
 }
 
 func getStreamRoute(playAuth *playauth.Authorizer) gin.HandlerFunc {
@@ -50,7 +55,6 @@ func streamMessage(ctx *gin.Context, message mediaindex.Message, playAuth *playa
 		return
 	}
 	w := ctx.Writer
-	r := ctx.Request
 	authHash := ctx.Query("hash")
 	if authHash == "" {
 		http.Error(w, "missing hash param", http.StatusBadRequest)
@@ -58,7 +62,7 @@ func streamMessage(ctx *gin.Context, message mediaindex.Message, playAuth *playa
 	}
 
 	file, worker, err := utils.TimeFuncWithResult2(log, "FileFromMessage", func() (*types.File, *bot.Worker, error) {
-		return fetchFile(ctx, message)
+		return fetchFileFunc(ctx, message)
 	})
 	if err != nil {
 		http.Error(w, err.Error(), fileErrorStatus(err, http.StatusBadRequest))
@@ -75,6 +79,13 @@ func streamMessage(ctx *gin.Context, message mediaindex.Message, playAuth *playa
 		http.Error(w, "invalid hash", http.StatusBadRequest)
 		return
 	}
+
+	serveFileStream(ctx, file, worker)
+}
+
+func serveFileStream(ctx *gin.Context, file *types.File, worker *bot.Worker) {
+	w := ctx.Writer
+	r := ctx.Request
 
 	title := ctx.Query("title")
 	var filename string

@@ -1,5 +1,12 @@
 # TG-FileStreamBot 改造更新日志
 
+## [2026-12-06]
+
+### Changed
+
+- `/v/:filename` 改为直接流式输出媒体内容（不再 `302` 重定向至 `/stream/`），并新增 `HEAD /v/:filename` 支持。
+- `/_fsb/stream-gate` 新增 `/v/` 路径 HMAC 验签，Nginx 正式模板扩展为 `location ~ ^/(?:v|stream)/` 共享 1MB 分片缓存与流量限额网关，同步更新 `docs/nginx.md`。
+
 ## [2026-12-02]
 
 ### Added

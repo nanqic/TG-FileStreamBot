@@ -138,6 +138,35 @@ func TestStreamGateAndModes(t *testing.T) {
 		if resExempt.Code != http.StatusNoContent {
 			t.Fatalf("exempt host with secret got %d, want 204", resExempt.Code)
 		}
+
+		// /v/* verification via StreamGate
+		sigV := auth.SignVideoKey("S0107", exp)
+		for _, tc := range []struct {
+			name   string
+			uri    string
+			host   string
+			secret string
+			want   int
+		}{
+			{"unsigned /v", "/v/S0107", "cx.196212.xyz", "", http.StatusUnauthorized},
+			{"valid /v", "/v/S0107?exp=" + expStr + "&sig=" + sigV, "cx.196212.xyz", "", http.StatusNoContent},
+			{"valid /v with ext and title", "/v/S0107.mp4?title=abc&exp=" + expStr + "&sig=" + sigV, "cx.196212.xyz", "", http.StatusNoContent},
+			{"wrong key /v", "/v/S0108?exp=" + expStr + "&sig=" + sigV, "cx.196212.xyz", "", http.StatusUnauthorized},
+			{"empty /v/", "/v/?exp=" + expStr + "&sig=" + sigV, "cx.196212.xyz", "", http.StatusUnauthorized},
+			{"nested /v/a/b", "/v/a/b?exp=" + expStr + "&sig=" + sigV, "cx.196212.xyz", "", http.StatusUnauthorized},
+			{"exempt /v with secret", "/v/S0107", "cdn.196212.xyz", "proxy-exempt", http.StatusNoContent},
+		} {
+			reqV := httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/_fsb/stream-gate", nil)
+			reqV.Header.Set("X-Original-URI", tc.uri)
+			if tc.secret != "" {
+				reqV.Header.Set(ExemptSecretHeader, tc.secret)
+			}
+			resV := httptest.NewRecorder()
+			router.ServeHTTP(resV, reqV)
+			if resV.Code != tc.want {
+				t.Fatalf("%s: got %d, want %d", tc.name, resV.Code, tc.want)
+			}
+		}
 	})
 
 	t.Run("warn mode allows unsigned", func(t *testing.T) {
@@ -195,7 +224,29 @@ func TestStreamGateAndModes(t *testing.T) {
 			t.Fatalf("backup origin rejected stream redirect %q: %v", locStream, err)
 		}
 
-		// 2. Exempt /v/* over quota -> 302 with signed /v/ URL
+		// 2. Exempt /v/* over quota via StreamGate -> 403 with signed /v/ URL
+		reqGateV := httptest.NewRequest(http.MethodGet, "http://cdn.196212.xyz/_fsb/stream-gate", nil)
+		reqGateV.Header.Set("X-Original-URI", "/v/S0107.mp4?title=abc")
+		reqGateV.Header.Set(ExemptSecretHeader, "proxy-exempt")
+		resGateV := httptest.NewRecorder()
+		router.ServeHTTP(resGateV, reqGateV)
+		if resGateV.Code != http.StatusForbidden {
+			t.Fatalf("exempt over-quota /v stream-gate got %d, want 403", resGateV.Code)
+		}
+		locGateV := resGateV.Header().Get("Location")
+		parsedGateV, err := url.Parse(locGateV)
+		if err != nil {
+			t.Fatalf("parse /v stream-gate redirect location failed: %v", err)
+		}
+		if parsedGateV.Host != "backup.196212.xyz" || parsedGateV.Path != "/v/S0107.mp4" {
+			t.Fatalf("unexpected /v stream-gate redirect target: %q", locGateV)
+		}
+		qGateV := parsedGateV.Query()
+		if _, err := backupAuth.VerifyVideoKey("S0107", qGateV.Get("exp"), qGateV.Get("sig"), now); err != nil {
+			t.Fatalf("backup origin rejected /v stream-gate redirect %q: %v", locGateV, err)
+		}
+
+		// 3. Exempt /v/* over quota -> 302 with signed /v/ URL
 		reqV := httptest.NewRequest(http.MethodGet, "http://cdn.196212.xyz/v/S0107.mp4?title=abc", nil)
 		reqV.Header.Set(ExemptSecretHeader, "proxy-exempt")
 		resV := httptest.NewRecorder()

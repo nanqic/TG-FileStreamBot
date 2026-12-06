@@ -1,8 +1,11 @@
 package routes
 
 import (
+	"EverythingSuckz/fsb/internal/bot"
 	"EverythingSuckz/fsb/internal/mediaindex"
 	"EverythingSuckz/fsb/internal/playauth"
+	"EverythingSuckz/fsb/internal/types"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -87,13 +90,62 @@ func TestStreamRoutesWithPlayAuthEnforce(t *testing.T) {
 	}
 }
 
-func TestIndexedStreamPathKeepsExistingCacheKey(t *testing.T) {
-	series := mediaindex.Message{ChannelID: 1111111111, MessageID: 42}
-	chat := mediaindex.Message{ChannelID: 2222222222, MessageID: 42}
-	if got := indexedStreamPath(series.ChannelID, "S0001", series); got != "/stream/42" {
-		t.Errorf("existing channel stream path = %q", got)
+func TestStreamByFileNameServesDirectStreamHeaders(t *testing.T) {
+	origFetch := fetchFileFunc
+	t.Cleanup(func() {
+		fetchFileFunc = origFetch
+	})
+	fetchFileFunc = func(_ context.Context, _ mediaindex.Message) (*types.File, *bot.Worker, error) {
+		return &types.File{
+			FileSize: 4096,
+			FileName: "S0001-ld.mp4",
+			MimeType: "video/mp4",
+			ID:       999,
+		}, nil, nil
 	}
-	if got := indexedStreamPath(series.ChannelID, "22000", chat); got != "/stream/index/22000" {
-		t.Errorf("other channel stream path = %q", got)
+
+	router := gin.New()
+	Load(zap.NewNop(), router, mediaindex.Index{
+		"S0001-ld": {ChannelID: 1111111111, MessageID: 42},
+	}, nil)
+
+	// Full HEAD request -> 200 OK without 302 redirect
+	resFull := httptest.NewRecorder()
+	router.ServeHTTP(resFull, httptest.NewRequest(http.MethodHead, "/v/S0001-ld", nil))
+	if resFull.Code != http.StatusOK {
+		t.Fatalf("HEAD /v/S0001-ld got %d, want 200", resFull.Code)
+	}
+	if loc := resFull.Header().Get("Location"); loc != "" {
+		t.Fatalf("unexpected redirect Location %q", loc)
+	}
+	if got := resFull.Header().Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("Accept-Ranges = %q, want bytes", got)
+	}
+	if got := resFull.Header().Get("Content-Type"); got != "video/mp4" {
+		t.Fatalf("Content-Type = %q, want video/mp4", got)
+	}
+	if got := resFull.Header().Get("Content-Length"); got != "4096" {
+		t.Fatalf("Content-Length = %q, want 4096", got)
+	}
+	if got := resFull.Header().Get("Content-Disposition"); got != `inline; filename="S0001-ld.mp4"` {
+		t.Fatalf("Content-Disposition = %q", got)
+	}
+
+	// Range HEAD request -> 206 Partial Content without 302 redirect
+	reqRange := httptest.NewRequest(http.MethodHead, "/v/S0001-ld", nil)
+	reqRange.Header.Set("Range", "bytes=0-1023")
+	resRange := httptest.NewRecorder()
+	router.ServeHTTP(resRange, reqRange)
+	if resRange.Code != http.StatusPartialContent {
+		t.Fatalf("HEAD Range /v/S0001-ld got %d, want 206", resRange.Code)
+	}
+	if loc := resRange.Header().Get("Location"); loc != "" {
+		t.Fatalf("unexpected redirect Location %q", loc)
+	}
+	if got := resRange.Header().Get("Content-Range"); got != "bytes 0-1023/4096" {
+		t.Fatalf("Content-Range = %q, want bytes 0-1023/4096", got)
+	}
+	if got := resRange.Header().Get("Content-Length"); got != "1024" {
+		t.Fatalf("Content-Length = %q, want 1024", got)
 	}
 }

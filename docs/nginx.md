@@ -6,7 +6,7 @@
 
 - [`deploy/nginx/fsb-cache.conf`](../deploy/nginx/fsb-cache.conf) —— http 上下文，定义 `proxy_cache_path` 和缓存日志格式
 - [`deploy/nginx/fsb-site-http.conf`](../deploy/nginx/fsb-site-http.conf) —— **纯 HTTP 引导模板**，首次部署/换域名时先用它，避免卡在证书文件不存在
-- [`deploy/nginx/fsb-site.conf`](../deploy/nginx/fsb-site.conf) —— 正式 server 块，含 TLS 和 `/stream/` 的 slice + proxy_cache
+- [`deploy/nginx/fsb-site.conf`](../deploy/nginx/fsb-site.conf) —— 正式 server 块，含 TLS 和 `/v/`、`/stream/` 的 slice + proxy_cache
 
 ## 部署步骤
 
@@ -55,15 +55,15 @@ certbot renew --cert-name media.example.com --dry-run --run-deploy-hooks
 
 ## 流量限额与缓存
 
-更新 FSB 后，合并正式模板中 `/stream/` 开头的网关检查（`auth_request /_fsb/stream-gate`、`proxy_cache_key`）以及 `/_fsb/stream-gate`、`@fsb_traffic_redirect` 两个 `location`，再运行 `nginx -t` 和 `systemctl reload nginx`。Nginx 在查找缓存前调用 `/_fsb/stream-gate` 完成 HMAC 验签（未授权返回 `401` 直接拦截，不触发限额跳转）并读取 FSB 内存中的限额状态；超限时由 FSB 返回 `403` 与完整的 `Location`（免签 CDN 请求在跳转至强制鉴权备用节点前会自动补签），再经 `@fsb_traffic_redirect` 以 `302` 跳往备用域名。缓存分片仍保留在磁盘。配置方式见 [按月限制服务器出站流量](systemd.md#按月限制服务器出站流量)。
+更新 FSB 后，合并正式模板中 `location ~ ^/(?:v|stream)/` 的网关检查（`auth_request /_fsb/stream-gate`、`proxy_cache_key`）以及 `/_fsb/stream-gate`、`@fsb_traffic_redirect` 两个 `location`，再运行 `nginx -t` 和 `systemctl reload nginx`。Nginx 在查找缓存前调用 `/_fsb/stream-gate` 完成 HMAC 验签（未授权返回 `401` 直接拦截，不触发限额跳转）并读取 FSB 内存中的限额状态；超限时由 FSB 返回 `403` 与完整的 `Location`（免签 CDN 请求在跳转至强制鉴权备用节点前会自动补签），再经 `@fsb_traffic_redirect` 以 `302` 跳往备用域名。缓存分片仍保留在磁盘。配置方式见 [按月限制服务器出站流量](systemd.md#按月限制服务器出站流量)。
 
 验收时可暂时把限额调低至当前 TX 已达到的值，重启 FSB，然后对主域名发起一个已有缓存的 Range 请求。确认响应是 302，`Location` 的路径及查询参数和原链接一致（免签 CDN 还会附带 `exp` 与 `sig`），再恢复正式限额。
 
-每个进入 `/stream/` 的客户端请求都会先发起一次本机 `auth_request /_fsb/stream-gate`（透传 `X-Original-URI` 与 `X-FSB-Exempt-Secret`；直连专属节点应将该请求头设为 `""` 剥离客户端伪造头），包括缓存命中以及 FSB 限额设为 `0` 的情况。FSB 无法响应检查时，Nginx 会返回 500，已缓存的分片也会受影响。只有**同时关闭**流量限额且 `PLAY_AUTH_MODE=off` 的站点，才可移除 `/stream/` 中的 `auth_request`、`auth_request_set` 和 `error_page 403` 及相关专用 `location`，恢复直接读取缓存。
+每个进入 `/v/` 或 `/stream/` 的客户端请求都会先发起一次本机 `auth_request /_fsb/stream-gate`（透传 `X-Original-URI` 与 `X-FSB-Exempt-Secret`；直连专属节点应将该请求头设为 `""` 剥离客户端伪造头），包括缓存命中以及 FSB 限额设为 `0` 的情况。FSB 无法响应检查时，Nginx 会返回 500，已缓存的分片也会受影响。只有**同时关闭**流量限额且 `PLAY_AUTH_MODE=off` 的站点，才可移除 `location ~ ^/(?:v|stream)/` 中的 `auth_request`、`auth_request_set` 和 `error_page 403` 及相关专用 `location`，恢复直接读取缓存。
 
 ## 为什么用 slice 而不是普通 proxy_cache
 
-`/stream/` 支持 HTTP Range，客户端拖动进度条时只会请求某一段。如果按整文件缓存，一个 2 GB 的片子看到第 3 分钟就要先缓存 2 GB；用 `slice 1m` 后缓存粒度是 1 MB，看到哪里缓存到哪里，`proxy_cache_key` 带上 `$slice_range` 就不会互相覆盖。
+`/v/` 与 `/stream/` 均支持 HTTP Range，客户端拖动进度条时只会请求某一段。如果按整文件缓存，一个 2 GB 的片子看到第 3 分钟就要先缓存 2 GB；用 `slice 1m` 后缓存粒度是 1 MB，看到哪里缓存到哪里，`proxy_cache_key` 带上 `$slice_range` 就不会互相覆盖。
 
 ## 参数说明
 
@@ -91,10 +91,10 @@ certbot renew --cert-name media.example.com --dry-run --run-deploy-hooks
 [`deploy/nginx/fsb-cache.conf`](../deploy/nginx/fsb-cache.conf) 与 [`deploy/nginx/fsb-site.conf`](../deploy/nginx/fsb-site.conf) 默认集成了源站侧的防爬虫与防 CC 规则，即使请求绕过 Cloudflare 直连源站（或节点未开橙云代理），也能在 Nginx 层直接拦截并限制单客户端消耗：
 
 - **真实 IP 识别（防伪造）**：通过 `geo $fsb_net_type` 区分本机/内网（`local`）、Cloudflare 回源 IP 段（`cf`）与公网直连（`direct`）。仅当请求来自 Cloudflare 回源段时读取 `CF-Connecting-IP`，直连请求强制使用 `$remote_addr`（避免伪造头绕过限流），本机与内网（如多节点缓存集群通信）豁免限流。
-- **User-Agent 白名单（`403` 拦截）**：仅放行真实浏览器（`Mozilla/5.0`）及常见安卓/iOS 客户端与播放器（`Android`、`Dalvik/`、`dumedia`、`ExoPlayer`、`stagefright`、`okhttp`、`AppleCoreMedia`、`CFNetwork`），阻止 `curl`、`wget`、Python 脚本等自动化遍历工具直接消耗源站流量与 CPU。拦截放在 `server` 块顶层执行，避免触发 `/stream/` 内部 `error_page 403 = @fsb_traffic_redirect` 的限额跳转。
+- **User-Agent 白名单（`403` 拦截）**：仅放行真实浏览器（`Mozilla/5.0`）及常见安卓/iOS 客户端与播放器（`Android`、`Dalvik/`、`dumedia`、`ExoPlayer`、`stagefright`、`okhttp`、`AppleCoreMedia`、`CFNetwork`），阻止 `curl`、`wget`、Python 脚本等自动化遍历工具直接消耗源站流量与 CPU。拦截放在 `server` 块顶层执行，避免触发 `/v/` 与 `/stream/` 内部 `error_page 403 = @fsb_traffic_redirect` 的限额跳转。
 - **CC 限频与单连接限速（`429` + 限速）**：
-  - `/v/` 等普通入口：`limit_req zone=fsb_api_req burst=20 nodelay`（单 IP 10 req/s）。
-  - `/stream/` 取流入口：`limit_req zone=fsb_stream_req burst=40 nodelay`（单 IP 20 req/s）、`limit_conn fsb_stream_conn 16`（单 IP 最多 16 个并发连接），并设置 `limit_rate_after 8m` + `limit_rate 1500k`（首段 8 MB 全速起播，之后单连接限速 1.5 MB/s，远高于 720p ~800 kbit/s 的码率，不影响正常播放拖动，同时限制单线程满速拉流）。
+  - 首页等普通入口：`limit_req zone=fsb_api_req burst=20 nodelay`（单 IP 10 req/s）。
+  - `/v/` 与 `/stream/` 取流入口：`limit_req zone=fsb_stream_req burst=40 nodelay`（单 IP 20 req/s）、`limit_conn fsb_stream_conn 16`（单 IP 最多 16 个并发连接），并设置 `limit_rate_after 8m` + `limit_rate 1500k`（首段 8 MB 全速起播，之后单连接限速 1.5 MB/s，远高于 720p ~800 kbit/s 的码率，不影响正常播放拖动，同时限制单线程满速拉流）。
 
 验收命令：
 
@@ -102,7 +102,7 @@ certbot renew --cert-name media.example.com --dry-run --run-deploy-hooks
 # 1. 默认 curl UA 应直接返回 403
 curl -sI https://media.example.com/v/S0001
 
-# 2. 浏览器 UA 与安卓原生 UA 应正常放行（返回 302 / 200 / 206 等，非 403）
+# 2. 浏览器 UA 与安卓原生 UA 应正常放行（返回 200 / 206 等，非 403）
 curl -sI -A "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36" https://media.example.com/v/S0001
 curl -sI -A "Dalvik/2.1.0 (Linux; U; Android 15)" https://media.example.com/v/S0001
 ```
@@ -110,12 +110,11 @@ curl -sI -A "Dalvik/2.1.0 (Linux; U; Android 15)" https://media.example.com/v/S0
 ## 验证缓存是否生效
 
 ```bash
-u="https://media.example.com/v/S0001"          # 换成索引里真实存在的播放键
-real=$(curl -s -o /dev/null -w '%{redirect_url}' "$u")
+u="https://media.example.com/v/S0001"          # 换成索引里真实存在的播放键（若开启 PLAY_AUTH_MODE=enforce，需附带 ?exp=...&sig=...）
 
-# 同一个分片请求两次：第一次 MISS，第二次 HIT
-curl -s -o /dev/null -r 0-1023 -D - "$real" | grep -i x-cache-status
-curl -s -o /dev/null -r 0-1023 -D - "$real" | grep -i x-cache-status
+# 同一个分片请求两次：第一次 MISS，第二次 HIT（直接返回 206，无 302）
+curl -s -o /dev/null -r 0-1023 -D - -A "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36" "$u" | grep -iE 'HTTP/|x-cache-status'
+curl -s -o /dev/null -r 0-1023 -D - -A "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36" "$u" | grep -iE 'HTTP/|x-cache-status'
 
 du -sh /var/cache/nginx/fsb      # 缓存占用
 tail -f /var/log/nginx/fsb.cache.log
@@ -140,24 +139,19 @@ awk '{for(i=1;i<=NF;i++) if ($i ~ /^cache=/) c[$i]++} END {for (k in c) print k,
 
 **能解决：**
 
-- 重复播放可复用已缓存的媒体分片，减少 Telegram 文件请求。`/v/` 入口仍依赖文件元数据
+- 重复播放可复用已缓存的媒体分片，减少 Telegram 文件请求
 - 拖动进度条、多人同时看同一部片时的回源压力（配合 `proxy_cache_lock`）
 - 上游抖动时用旧片顶住（`proxy_cache_use_stale`）
 
 **不能解决：**
 
 - **Telegram 的 `FLOOD_WAIT` 限流**。缓存只能减少请求量，冷门片首次播放照样要回源。真被限流了，重启 fsb 是没用的：限流绑在 bot session 上，`fsb.session` 不变，重启只是重建连接、丢掉正在传输的流，等待时间不会消失。
-- **消息删除后的首次访问**。`/v/<key>` 会先向 Telegram `fetchFile` 再 302，消息删了且 FSB 内存里的元数据缓存已失效时，这里直接 404，浏览器根本拿不到新直链。
+- **消息删除后的冷缓存访问**。冷门分片回源时 `/v/<key>` 会向 Telegram `fetchFile`，若消息已删且 FSB 内存里的元数据缓存已失效，回源请求直接失败（404）。
 - 索引里没有的播放键，仍然是 404。
 
 ### 消息删除后，缓存到底还能救多少
 
-两个条件必须**同时**成立才能继续播：
-
-1. 客户端此前已经拿到过该文件的 `/stream/...?hash=...` 直链（例如之前播过，或播放器把 302 的目标存了下来）；
-2. 这次请求的字节区间已经在 nginx 缓存里且未过期 —— 命中时 nginx 完全不问 FSB，消息删没删都无所谓。
-
-缺失的分片会回源。FSB 的元数据缓存失效后，已删除消息对应的回源请求会失败。
+只要这次请求的字节区间已经在 nginx 缓存里且未过期 —— 命中时 nginx 完全不问 FSB（仅走本地 `stream-gate` 验签与限额检查），消息删没删都无所谓；缺失的分片仍会回源，FSB 的元数据缓存失效后，已删除消息对应的回源请求会失败。
 
 ## 附：更严格的变体 —— 只缓存带 Range 的请求
 
