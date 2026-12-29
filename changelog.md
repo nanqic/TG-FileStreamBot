@@ -1,5 +1,15 @@
 # TG-FileStreamBot 改造更新日志
 
+## [2026-12-29]
+
+### Added
+
+- 新增 `scripts/purge_variants` 与 `scripts/audit_channels` 运维脚本（支持 `USER_SESSION` MTProto 批量清理指定后缀变体及全量频道历史与 `video-index.json` 核对/清理未索引多余文件）。
+
+### Changed
+
+- 从 `video-index.json` 及对应 Telegram 频道中移除全部 `-ld`、`-aac`、`-opus` 变体条目（共移除 26,505 条，保留 12,955 条主资源映射）。
+
 ## [2026-12-06]
 
 ### Changed
